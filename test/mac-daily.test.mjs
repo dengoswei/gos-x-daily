@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { effectiveSources } from '../source-config.mjs';
@@ -230,4 +232,43 @@ test('runProductionDaily routes Gemini 4 models through Interactions API and res
   ]);
   const validation = await cli(['validate-publication', '--publication', result.publication]);
   assert.equal(validation.status, 'structural_review_binding_passed_not_semantic_proof');
+});
+
+test('Mac Gemini uses the configured CONNECT proxy even when it refuses the tunnel', async t => {
+  const proxy = createServer();
+  const listening = once(proxy, 'listening');
+  proxy.listen(0, '127.0.0.1');
+  try {
+    await listening;
+  } catch (error) {
+    if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+    t.skip('Loopback listener is restricted by the execution sandbox');
+    return;
+  }
+  t.after(() => new Promise(resolve => proxy.close(resolve)));
+  const destinations = [];
+  proxy.on('connect', (request, socket) => {
+    destinations.push(request.url);
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  });
+
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-mac-gemini-proxy-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const f = await makeApiFinalFixture(root);
+  fs.writeFileSync(path.join(f.runDir, 'sources.frozen.json'), JSON.stringify({ watchProfiles: [], blogs: [], feeds: [] }));
+  const keyFile = path.join(root, 'synthetic-gemini-key');
+  fs.writeFileSync(keyFile, 'GEMINI_API_KEY=synthetic-gemini-placeholder\n');
+  const directModelRequests = [];
+  await assert.rejects(runProductionDaily({
+    ...f, dataDir: path.join(root, 'state-data'), keyFile,
+    screenModel: 'gemini-4-hydrogen', composeModel: 'gemini-4-neon',
+    geminiProxyUrl: 'http://127.0.0.1:' + proxy.address().port,
+    fetchImpl: async url => {
+      if (new URL(url).hostname === 'generativelanguage.googleapis.com') directModelRequests.push(url);
+      return new Response('Synthetic request blocked', { status: 400 });
+    },
+  }), /select_topics.*provider \(gemini\) failed/);
+  assert.ok(destinations.length > 0, 'Gemini attempted a CONNECT tunnel');
+  assert.deepEqual([...new Set(destinations)], ['generativelanguage.googleapis.com:443']);
+  assert.deepEqual(directModelRequests, []);
 });

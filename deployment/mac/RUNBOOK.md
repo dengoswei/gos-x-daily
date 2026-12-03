@@ -11,6 +11,12 @@ legacy records and portable callers. The coordinating agent collects/imports
 inputs and waits for delivery, without adding semantic review or routine approval.
 Model roles can be provisioned in `deployment.local.json` via `model.modelsFile`,
 using the repository provider schema with required screen/compose/review roles.
+Set `model.geminiProxyUrl` in the same file to a credential-free HTTP(S) proxy
+origin for the official Gemini Interactions endpoint. With a configured proxy,
+every request to that endpoint uses a dedicated CONNECT tunnel with normal TLS
+verification. Proxy errors fail the Gemini stage. The pinned Mac Node runtime
+supports this per-request proxy. Promote local config changes with the release
+installer so the wrapper records the new config hash.
 
 
 

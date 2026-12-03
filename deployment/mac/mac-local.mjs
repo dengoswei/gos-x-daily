@@ -298,7 +298,8 @@ export async function main(args) {
         dataDir: path.join(base, 'v2'), ledgerDir: config.ledgerDir,
         keyFile: deployment.model?.apiDraft?.keyFile, screenModel: deployment.model?.apiDraft?.models?.screen,
         composeModel: deployment.model?.apiDraft?.models?.compose,
-        reviewModel: deployment.model?.apiDraft?.models?.review, modelsFile: deployment.model?.modelsFile });
+        reviewModel: deployment.model?.apiDraft?.models?.review, modelsFile: deployment.model?.modelsFile,
+        geminiProxyUrl: deployment.model?.geminiProxyUrl });
       if (command === 'daily') return completed;
       stageRef.current = 'publish';
       const delivered = await main(['publish', '--publication', completed.publication]);
