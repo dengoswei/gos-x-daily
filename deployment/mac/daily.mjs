@@ -21,18 +21,21 @@ const isGeminiModel = name => /^gemini-/i.test(String(name ?? ''));
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 
-export function createMacModelFetch(fetchImpl, geminiProxyUrl) {
+export function createMacModelFetch(fetchImpl, proxyEnv = process.env) {
+  const proxyUrl = proxyEnv.https_proxy || proxyEnv.HTTPS_PROXY;
   let geminiAgent;
-  if (geminiProxyUrl !== undefined) {
-    const proxy = new URL(geminiProxyUrl);
+  if (proxyUrl) {
+    const proxy = new URL(proxyUrl);
     if (!['http:', 'https:'].includes(proxy.protocol) || proxy.username || proxy.password ||
         proxy.pathname !== '/' || proxy.search || proxy.hash) {
-      throw new Error('model.geminiProxyUrl must be a credential-free HTTP or HTTPS proxy origin');
+      throw new Error('HTTPS_PROXY must be a credential-free HTTP or HTTPS proxy origin');
     }
     if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
-      throw new Error('model.geminiProxyUrl requires Node.js with built-in HTTP proxy support');
+      throw new Error('HTTPS_PROXY requires Node.js with built-in HTTP proxy support for Gemini');
     }
-    geminiAgent = new Agent({ proxyEnv: { HTTPS_PROXY: proxy.origin } });
+    geminiAgent = new Agent({ proxyEnv: {
+      HTTPS_PROXY: proxy.origin, NO_PROXY: proxyEnv.no_proxy || proxyEnv.NO_PROXY || '',
+    } });
   }
   return async (url, init) => {
     if (url === endpoint) {
@@ -180,12 +183,12 @@ export function preparePublication(runDir, revisionOf) {
 
 export async function runProductionDaily({ runDir, runsDir, dataDir, ledgerDir, keyFile,
   screenModel = model, composeModel = model, reviewModel = composeModel, modelsFile: configuredModelsFile,
-  geminiProxyUrl, fetchImpl = globalThis.fetch }) {
+  proxyEnv = process.env, fetchImpl = globalThis.fetch }) {
   const { run, sources, sourcesPath } = frozenApiRun(runsDir, runDir);
   assertCollection(sources);
   const resultPath = path.join(runDir, 'daily-result.json');
   if (fs.existsSync(resultPath)) return read(resultPath);
-  const modelFetch = createMacModelFetch(fetchImpl, geminiProxyUrl);
+  const modelFetch = createMacModelFetch(fetchImpl, proxyEnv);
   const lock = acquireLeaseLock(path.join(runDir, 'daily.lock'));
   const heartbeat = setInterval(() => lock.heartbeat('daily'), 60000);
   heartbeat.unref();

@@ -77,9 +77,11 @@ anonymous X scraping/embed checks that fail with HTTP 403, and do not place priv
 snippets in the public-supplement file. Legacy backlog bodies without recorded
 public provenance stay local until publicly reverified.
 
-Run `local deliver --run RUN` through the provisioned wrapper as a standalone
-command (never chained in the same shell invocation with staging or mail-audit
-file copies). When sandbox restrictions prevent the authorized operation, use the available
+After sourcing the user's shell configuration, run the revision-pinned
+`with-proxy node DEPLOYMENT_HOME/run.mjs local deliver --run RUN` as a standalone
+command. The shell prefix supplies the standard proxy environment for the
+Gemini requests. Keep staging and mail-audit copies in separate invocations.
+When sandbox restrictions prevent the authorized operation, use the available
 host-context permission mechanism with a concise justification citing
 the user's standing authorization for `model-input.mjs`-filtered payloads to
 `https://generativelanguage.googleapis.com/v1/interactions` (or `https://api.openai.com/v1`, `store: false`). It directly calls `runDailyV2` in

@@ -106,10 +106,11 @@ test('Mac production uses the repository funnel and reviews its output without a
     return Response.json({ id: 'synthetic-' + calls.length, model: 'gpt-6.1-sol', choices: [{ finish_reason: 'stop', message: { content } }],
       usage: { prompt_tokens: 100, completion_tokens: 100 } });
   };
-  await assert.rejects(runProductionDaily({ ...f, dataDir: path.join(root, 'state-data'), keyFile, fetchImpl }),
+  const dailyArgs = { ...f, dataDir: path.join(root, 'state-data'), keyFile, proxyEnv: {}, fetchImpl };
+  await assert.rejects(runProductionDaily(dailyArgs),
     /Provider HTTP 400/);
   interruptFirstReview = false;
-  const result = await runProductionDaily({ ...f, dataDir: path.join(root, 'state-data'), keyFile, fetchImpl });
+  const result = await runProductionDaily(dailyArgs);
   assert.equal(result.pipeline, 'run-daily.mjs');
   assert.deepEqual(calls, ['screen', 'compose', 'review']);
   const validation = await cli(['validate-publication', '--publication', result.publication]);
@@ -130,7 +131,7 @@ test('Mac production uses the repository funnel and reviews its output without a
   assert.match(delivered, /浏览器有界抽样（近24小时与近48小时均未做全量区间遍历验证/);
   assert.ok(!delivered.includes('### 运行自检'));
   assert.deepEqual(fs.readdirSync(f.ledgerDir), ledgerBefore);
-  const again = await runProductionDaily({ ...f, dataDir: path.join(root, 'state-data'), keyFile, fetchImpl });
+  const again = await runProductionDaily(dailyArgs);
   assert.equal(again.publication, result.publication);
   assert.equal(calls.length, 3);
   // Operational review retries reuse only the byte-bound writer transcript.
@@ -222,7 +223,8 @@ test('runProductionDaily routes Gemini 4 models through Interactions API and res
   const beforeGemini = process.env.GEMINI_API_KEY;
   const result = await runProductionDaily({
     ...f, dataDir: path.join(root, 'state-data'), keyFile,
-    screenModel: 'gemini-4-hydrogen', composeModel: 'gemini-4-neon', reviewModel: 'gemini-4-neon', fetchImpl,
+    screenModel: 'gemini-4-hydrogen', composeModel: 'gemini-4-neon', reviewModel: 'gemini-4-neon',
+    proxyEnv: {}, fetchImpl,
   });
   assert.equal(process.env.GEMINI_API_KEY, beforeGemini);
   assert.deepEqual(seen, [
@@ -234,7 +236,7 @@ test('runProductionDaily routes Gemini 4 models through Interactions API and res
   assert.equal(validation.status, 'structural_review_binding_passed_not_semantic_proof');
 });
 
-test('Mac Gemini uses the configured CONNECT proxy even when it refuses the tunnel', async t => {
+test('Mac Gemini uses HTTPS_PROXY even when it refuses the CONNECT tunnel', async t => {
   const proxy = createServer();
   const listening = once(proxy, 'listening');
   proxy.listen(0, '127.0.0.1');
@@ -262,7 +264,7 @@ test('Mac Gemini uses the configured CONNECT proxy even when it refuses the tunn
   await assert.rejects(runProductionDaily({
     ...f, dataDir: path.join(root, 'state-data'), keyFile,
     screenModel: 'gemini-4-hydrogen', composeModel: 'gemini-4-neon',
-    geminiProxyUrl: 'http://127.0.0.1:' + proxy.address().port,
+    proxyEnv: { HTTPS_PROXY: 'http://127.0.0.1:' + proxy.address().port },
     fetchImpl: async url => {
       if (new URL(url).hostname === 'generativelanguage.googleapis.com') directModelRequests.push(url);
       return new Response('Synthetic request blocked', { status: 400 });
