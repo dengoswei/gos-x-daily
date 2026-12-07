@@ -1,0 +1,32 @@
+{
+  "weekly": [
+    { "name": "Megatron Core", "repo": "NVIDIA/Megatron-LM", "role": "core", "mergedPRs": true },
+    { "name": "vLLM", "repo": "vllm-project/vllm", "role": "core", "mergedPRs": true },
+    { "name": "SGLang", "repo": "sgl-project/sglang", "role": "core", "mergedPRs": true },
+    { "name": "VeRL", "repo": "verl-project/verl", "role": "core", "mergedPRs": true },
+    { "name": "slime", "repo": "THUDM/slime", "role": "reference", "mergedPRs": true },
+    { "name": "AReaL", "repo": "areal-project/AReaL", "role": "reference" },
+    { "name": "PyTorch", "repo": "pytorch/pytorch", "role": "core" },
+    { "name": "Transformer Engine", "repo": "NVIDIA/TransformerEngine", "role": "core" },
+    { "name": "CUDA", "role": "core", "notes": "https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html", "path": "/cuda/" },
+    { "name": "NCCL", "role": "core", "notes": "https://docs.nvidia.com/deeplearning/nccl/release-notes/index.html", "path": "/deeplearning/nccl/" },
+    { "name": "cuDNN", "role": "core", "notes": "https://docs.nvidia.com/deeplearning/cudnn/backend/latest/release-notes.html", "path": "/deeplearning/cudnn/" }
+  ],
+  "onDemand": [
+    { "name": "TorchTitan", "repo": "pytorch/torchtitan" },
+    { "name": "DeepSpeed", "repo": "deepspeedai/DeepSpeed" },
+    { "name": "Megatron Bridge", "repo": "NVIDIA-NeMo/Megatron-Bridge" },
+    { "name": "VeOmni", "repo": "ByteDance-Seed/VeOmni" },
+    { "name": "TensorRT-LLM", "repo": "NVIDIA/TensorRT-LLM" },
+    { "name": "Dynamo", "repo": "ai-dynamo/dynamo" },
+    { "name": "OpenRLHF", "repo": "OpenRLHF/OpenRLHF" },
+    { "name": "NeMo RL", "repo": "NVIDIA-NeMo/RL" },
+    { "name": "Hugging Face TRL", "repo": "huggingface/trl" },
+    { "name": "Triton", "repo": "triton-lang/triton" },
+    { "name": "FlashAttention", "repo": "Dao-AILab/flash-attention" },
+    { "name": "FlashInfer", "repo": "flashinfer-ai/flashinfer" },
+    { "name": "Transformers", "repo": "huggingface/transformers" },
+    { "name": "Ray", "repo": "ray-project/ray" },
+    { "name": "DeepEP", "repo": "deepseek-ai/DeepEP" }
+  ]
+}
