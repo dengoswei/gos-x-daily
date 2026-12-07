@@ -13,6 +13,7 @@
     "inspect": "node cli.mjs inspect-config",
     "eval:editorial": "node editorial-eval.mjs",
     "stats:editorial": "node editorial-stats.mjs",
-    "mac:update": "node tools/update-mac.mjs"
+    "mac:update": "node tools/update-mac.mjs",
+    "ai-infra-weekly": "node ai-infra-weekly/run.mjs"
   }
 }

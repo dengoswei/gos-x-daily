@@ -11,6 +11,7 @@ import { expectedReadback, nativeSenderArgs, normalizedReadback } from './transp
 import { effectiveSources } from '../../source-config.mjs';
 import { loadTasteConfig, saveBacklogPool } from '../../curation.mjs';
 import { acquireLeaseLock } from '../../telemetry.mjs';
+import { backfillDailyDoc, defaultDailyDocStateFile, syncDailyDoc } from './daily-doc.mjs';
 import { collectMacRun, parseCollectFlags } from './mac-collect.mjs';
 const base = deploymentHome();
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -39,7 +40,7 @@ export function loadLocalConfig() {
   if (fs.realpathSync(process.execPath) !== config.node.path) throw new Error('Use the provisioned Node executable');
   return config;
 }
-function cli(config, args, timeout = 55000) {
+export function cli(config, args, timeout = 55000) {
   const result = spawnSync(config.cli.path, ['--profile', config.profile, ...args], {
     encoding: 'utf8', shell: false, timeout, killSignal: 'SIGKILL', maxBuffer: 8*1024*1024,
   });
@@ -381,7 +382,16 @@ export async function main(args) {
     const markdown = readPublicationFile(p.rootDir,p.snapshotInputs.digestPath);
     return revise(config,sources.date,value('--reply-to'),{p,sources,markdown});
   }
-  if(command !== 'publish' || !args.includes('--publication')) throw new Error('Use doctor, start-run, collect, auto, daily, deliver, status --date, reconcile --date or publish --publication');
+  if (command === 'sync-doc') {
+    const date = value('--date');
+    if (!validDate(date)) throw new Error('A valid --date is required');
+    return syncDailyDoc({ config, date, ledgerDir: config.ledgerDir, stateFile: defaultDailyDocStateFile(base) });
+  }
+  if (command === 'backfill-doc') {
+    const days = args.includes('--days') ? Number.parseInt(value('--days'), 10) : 30;
+    return backfillDailyDoc({ config, ledgerDir: config.ledgerDir, stateFile: defaultDailyDocStateFile(base), days, overwrite: args.includes('--overwrite') });
+  }
+  if(command !== 'publish' || !args.includes('--publication')) throw new Error('Use doctor, start-run, collect, auto, daily, deliver, status --date, reconcile --date, sync-doc --date, backfill-doc or publish --publication');
   const p=publicationAt(value('--publication'),config);
   const sources=JSON.parse(readPublicationFile(p.rootDir,p.snapshotInputs.sourcesPath));
   const date=sources.date;
@@ -402,6 +412,14 @@ export async function main(args) {
   } else write(planFile,plan);
   // The portable sender's env shebang must select the same already-verified Node.
   const sent=sendDelivery(plan,{authorized:true,env:{...process.env,PATH:path.dirname(config.node.path)+path.delimiter+(process.env.PATH ?? ''),X_DAILY_ALLOW_SEND:'1'},target});
-  try { return {...sent,...readBack(config,date,{messageId:sent.messageId},plan)}; }
+  try {
+    const readback = readBack(config,date,{messageId:sent.messageId},plan);
+    let docSync;
+    if (fs.existsSync(defaultDailyDocStateFile(base))) {
+      try { docSync = syncDailyDoc({ config, date, ledgerDir: config.ledgerDir, stateFile: defaultDailyDocStateFile(base) }); }
+      catch (docError) { docSync = { status: 'doc_sync_failed', error: docError.message }; }
+    }
+    return { ...sent, ...readback, ...(docSync ? { docSync } : {}) };
+  }
   catch(error) { return {...sent,status:'accepted_readback_pending',readbackError:error.message,next:'reconcile only; do not resend'}; }
 }

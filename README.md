@@ -46,6 +46,15 @@ versioned here**; deployment-specific identity/configuration and history stay lo
 | Mac entry/controller/sole sender | `deployment/mac/` |
 | Sync and activate production | `npm run mac:update` |
 
+## AI Infra Weekly Progress
+
+The [weekly workflow](ai-infra-weekly/WORKFLOW.md) follows upstream training,
+inference, RL, and GPU infrastructure releases. `npm run ai-infra-weekly`
+exposes the collection, report preview, and Feishu delivery commands. Its Codex
+schedule uses the pinned Mac bot and a dedicated weekly ledger.
+
+## Daily schedule
+
 The scheduler runs the installed `run.mjs workflow` and follows the prompt from
 the verified production revision. That prompt links to operational references
 and worker instructions. The Mac controller owns scheduled delivery and alerts.
