@@ -25,7 +25,8 @@ import path from 'node:path';
 const home=path.dirname(new URL(import.meta.url).pathname);
 const s=JSON.parse(fs.readFileSync(path.join(home,'stub.json'),'utf8'));
 const args=process.argv.slice(2), op=args.includes('auth')?'auth':args.find(a=>a.startsWith('+'));
-fs.appendFileSync(path.join(home,'calls.log'),JSON.stringify({op,pid:process.pid,args})+'\\n');
+const group=args.includes('auth')?'auth':(args.find(a=>['im','docs','task'].includes(a))??'');
+fs.appendFileSync(path.join(home,'calls.log'),JSON.stringify({op,group,pid:process.pid,args})+'\\n');
 const sleep=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 let response;
 if(op==='auth') { sleep(s.authDelayMs??0); response=s.auth; }
@@ -35,11 +36,20 @@ else if(op==='+messages-send') {
   if(s.send==='fail') { console.error('synthetic send failure'); process.exit(1); }
   if(s.send==='hang') { sleep(s.hangMs??20000); fs.writeFileSync(path.join(home,'late-delivery.marker'),'delivered after deadline'); }
   response={ok:true,data:{message_id:s.sent.message_id}};
+} else if(group==='docs' && op==='+create') {
+  if(s.doc==='fail') { console.error('synthetic doc create failure'); process.exit(1); }
+  response={ok:true,data:{document:{document_id:s.docToken??'doxcnsynthdoc',url:s.docUrl??'https://example.invalid/docx/doxcnsynthdoc'}}};
+} else if(group==='docs' && op==='+update') {
+  if(s.doc==='fail') { console.error('synthetic doc update failure'); process.exit(1); }
+  response={ok:true,data:{document:{revision_id:2}}};
+} else if(group==='task' && op==='+create') {
+  if(s.task==='fail') { console.error('synthetic task failure'); process.exit(1); }
+  response={ok:true,data:{task:{guid:'synth-task-guid',url:'https://example.invalid/todo/synth-task-guid'}}};
 } else { console.error('Unexpected CLI operation'); process.exit(2); }
 console.log(JSON.stringify(response));
 `;
 
-export function macHome(t, { date = today(), notBeforeDate = date } = {}) {
+export function macHome(t, { date = today(), notBeforeDate = date, deliveryMode } = {}) {
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mac-fixture-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const ledger = path.join(home, 'ledger');
@@ -56,11 +66,18 @@ export function macHome(t, { date = today(), notBeforeDate = date } = {}) {
   const write = (file, value) => fs.writeFileSync(path.resolve(home, file), JSON.stringify(value));
   const stub = path.join(home, 'cli.mjs');
   fs.writeFileSync(stub, stubSource, { mode: 0o700 });
+  const docUrl = 'https://example.invalid/docx/doxcnsynthdoc';
+  const visibleContent = deliveryMode === 'doc-only'
+    ? `Gos X Daily 已更新 · ${date}\n今日 X AI 日报已置顶更新至云文档，欢迎查看并可随时在任意条目划词 @Bot 追问。\n打开 Gos X Daily 云文档 ${docUrl}`
+    : larkPostVisibleText(rendered);
   const stubState = { auth: { appId: profile, brand: 'feishu', userOpenId: userId, identities: { bot: { available: true, status: 'ready' } } },
-    history: [], send: 'ok', sent: { chat_id: chatId, message_id: sentId, sender: { id: profile }, content: larkPostVisibleText(rendered), message_app_link: 'https://example.invalid/message' } };
+    history: [], send: 'ok', doc: 'ok', task: 'ok', docToken: 'doxcnsynthdoc', docUrl,
+    sent: { chat_id: chatId, message_id: sentId, sender: { id: profile }, content: visibleContent, message_app_link: 'https://example.invalid/message' } };
   const stubWith = change => write('stub.json', { ...stubState, ...change });
   stubWith({});
-  write('mac.local.json', { schemaVersion: 1, namespace: 'gos-daily', reviewMode: 'self', ledgerDir: ledger, runsDir: path.join(home, 'runs'), profile, userId, chatId,
+  write('mac.local.json', { schemaVersion: 1, namespace: 'gos-daily', reviewMode: 'self',
+    ...(deliveryMode !== undefined ? { deliveryMode } : {}),
+    ledgerDir: ledger, runsDir: path.join(home, 'runs'), profile, userId, chatId,
     cli: { path: stub, sha256: sha(fs.readFileSync(stub)), version: 'synthetic' }, node: { path: node, sha256: sha(fs.readFileSync(node)) } });
   write('mac-authority.json', { owner: 'mac', remoteScheduleDisabled: true, evidence: 'synthetic ownership fixture', notBeforeDate, ledgerDir: ledger });
   write('sources.local.json', { synthetic: true });

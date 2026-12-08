@@ -28,6 +28,7 @@ const prefixFor = (config, date) => path.join(config.ledgerDir, hash(keyFor(date
 export function loadLocalConfig() {
   const config = read(path.join(base, 'mac.local.json'));
   if (config.schemaVersion !== 1 || config.namespace !== 'gos-daily' || config.reviewMode !== 'self' ||
+      (config.deliveryMode !== undefined && !['im-post', 'doc-only'].includes(config.deliveryMode)) ||
       !path.isAbsolute(config.ledgerDir) || !path.isAbsolute(config.runsDir) ||
       !/^cli_[a-f0-9]+$/.test(config.profile) || !/^ou_[a-f0-9]{32}$/.test(config.userId) ||
       !/^oc_[a-f0-9]{32}$/.test(config.chatId)) throw new Error('Invalid Mac deployment configuration');
@@ -119,6 +120,22 @@ function sameDayMessages(config, date) {
   } while (token);
   return messages;
 }
+function recordBacklogPublished(plan, date, messageId) {
+  const runDir = plan.publication?.rootDir;
+  if (runDir && date === todayInShanghai() && fs.existsSync(path.join(runDir, 'daily-result.json')) &&
+      !fs.existsSync(path.join(runDir, 'backlog-published.json'))) {
+    const stateDir = path.join(base, 'v2', 'state');
+    const lock = acquireLeaseLock(path.join(stateDir, 'run-daily.lock'), { stage: 'record_publication' });
+    try {
+      const state = read(path.join(runDir, 'prepare-state.json'));
+      saveBacklogPool(stateDir, {
+        reportDate: date, topics: state.topics.map(topic => ({ ...topic, _storeDir: path.join(runDir, 'store') })),
+        citedUrls: plan.publishedUrls, deferredTopicIds: new Map(state.deferredEntries ?? []), taste: loadTasteConfig(),
+      });
+      write(path.join(runDir, 'backlog-published.json'), { messageId, date });
+    } finally { lock.release(); }
+  }
+}
 function readBack(config, date, accepted, plan, prefix = prefixFor(config,date)) {
   const response = cli(config, ['im', '+messages-mget', '--as', 'bot', '--message-ids', accepted.messageId]);
   if (response.ok !== true) throw new Error('Accepted message could not be read back');
@@ -140,20 +157,32 @@ function readBack(config, date, accepted, plan, prefix = prefixFor(config,date))
     messageUrl:message.message_app_link, verifiedAt:new Date().toISOString(), verifiedSourceLinks:urls.length };
   const file=prefix+'.readback.json';
   if (!fs.existsSync(file)) write(file, { ...result, response });
-  const runDir = plan.publication?.rootDir;
-  if (runDir && date === todayInShanghai() && fs.existsSync(path.join(runDir, 'daily-result.json')) &&
-      !fs.existsSync(path.join(runDir, 'backlog-published.json'))) {
-    const stateDir = path.join(base, 'v2', 'state');
-    const lock = acquireLeaseLock(path.join(stateDir, 'run-daily.lock'), { stage: 'record_publication' });
-    try {
-      const state = read(path.join(runDir, 'prepare-state.json'));
-      saveBacklogPool(stateDir, {
-        reportDate: date, topics: state.topics.map(topic => ({ ...topic, _storeDir: path.join(runDir, 'store') })),
-        citedUrls: plan.publishedUrls, deferredTopicIds: new Map(state.deferredEntries ?? []), taste: loadTasteConfig(),
-      });
-      write(path.join(runDir, 'backlog-published.json'), { messageId: accepted.messageId, date });
-    } finally { lock.release(); }
+  recordBacklogPublished(plan, date, accepted.messageId);
+  return result;
+}
+function readBackDocReminder(config, date, accepted, plan, docUrl, prefix = prefixFor(config, date)) {
+  const response = cli(config, ['im', '+messages-mget', '--as', 'bot', '--message-ids', accepted.messageId]);
+  if (response.ok !== true) throw new Error('Accepted doc reminder could not be read back');
+  const messages = response.data?.messages;
+  const message = Array.isArray(messages) ? messages.find(item => item.message_id === accepted.messageId) : null;
+  if (!message || message.chat_id !== config.chatId || message.deleted || message.sender?.id !== config.profile) {
+    throw new Error('Readback doc reminder identity or recipient mismatch');
   }
+  if (typeof message.content !== 'string' || !message.content.includes(`Gos X Daily 已更新 · ${date}`)) {
+    throw new Error('Readback doc reminder text differs from the bound notice');
+  }
+  if (docUrl && !JSON.stringify(response.data).includes(docUrl)) {
+    throw new Error('Readback doc reminder does not include the living doc URL');
+  }
+  const result = {
+    status: 'sent_and_verified', deliveryMode: 'doc-only', date, messageId: accepted.messageId, chatId: config.chatId,
+    renderedSha256: hash(plan.args[7]), readbackVerified: true, exactVisibleText: true, layoutVerified: false,
+    ...(docUrl ? { docUrl } : {}),
+    messageUrl: message.message_app_link, verifiedAt: new Date().toISOString(), verifiedSourceLinks: plan.publishedUrls.length,
+  };
+  const file = prefix + '.readback.json';
+  if (!fs.existsSync(file)) write(file, { ...result, response });
+  recordBacklogPublished(plan, date, accepted.messageId);
   return result;
 }
 function publicationAt(file, config) {
@@ -362,7 +391,14 @@ export async function main(args) {
     if(command==='status') return {status:'already_accepted',date,messageId:accepted.messageId};
     verifyIdentity(config);
     const plan=read(prefix+'.plan.json');
-    const result=readBack(config,date,accepted,plan);
+    let result;
+    if (accepted.target?.deliveryMode === 'doc-only') {
+      const docStateFile = defaultDailyDocStateFile(base);
+      const docUrl = fs.existsSync(docStateFile) ? read(docStateFile)?.docUrl : undefined;
+      result = readBackDocReminder(config, date, accepted, plan, docUrl);
+    } else {
+      result = readBack(config, date, accepted, plan);
+    }
     // Reconciliation may repair a history write that failed after API acceptance.
     const history=path.join(config.ledgerDir,'published-urls.jsonl');
     if(!fs.existsSync(history) || !fs.readFileSync(history,'utf8').split('\n').filter(Boolean).some(line=>JSON.parse(line).idempotencyKey===keyFor(date))) {
@@ -401,7 +437,11 @@ export async function main(args) {
   if(p.snapshotInputs.transport !== 'feishu-post-v1') throw new Error('New publication requires reviewed native post transport');
   fs.accessSync(path.join(sourceRepo,'deployment/mac/mac-sender.mjs'), fs.constants.X_OK);
   verifyIdentity(config);
-  const existing=sameDayMessages(config,date).filter(m=>String(m.content).includes(`X AI 日报 ${date}`));
+  const deliveryMode = config.deliveryMode ?? 'im-post';
+  const existing = sameDayMessages(config, date).filter(m => {
+    const text = String(m.content);
+    return text.includes(`X AI 日报 ${date}`) || (deliveryMode === 'doc-only' && text.includes(`Gos X Daily 已更新 · ${date}`));
+  });
   if(existing.length) return {status:'already_present_requires_reconciliation',messageIds:existing.map(m=>m.message_id),date};
   const target=targetFor(config);
   const markdown=readPublicationFile(p.rootDir,p.snapshotInputs.digestPath);
@@ -410,6 +450,43 @@ export async function main(args) {
   if(fs.existsSync(planFile)) {
     if(JSON.stringify(read(planFile))!==JSON.stringify(plan)) throw new Error('Existing reserved plan differs; reconcile before changing it');
   } else write(planFile,plan);
+  if (deliveryMode === 'doc-only') {
+    const attempt = recordDeliveryAttempt(config.ledgerDir, {
+      date, idempotencyKey: keyFor(date), planSha256: plan.planSha256, target: { ...plan.target, deliveryMode: 'doc-only' },
+    });
+    let docSync;
+    let accepted;
+    try {
+      docSync = syncDailyDoc({
+        config, date, markdown: plan.args[7], ledgerDir: config.ledgerDir,
+        stateFile: defaultDailyDocStateFile(base), notify: true, createTask: true,
+      });
+      const messageId = docSync?.notification?.messageId;
+      if (!/^om_[a-z0-9]+$/.test(messageId ?? '')) throw new Error('Doc reminder message ID unconfirmed');
+      accepted = recordDeliveryReceipt(attempt, { messageId });
+    } catch (error) {
+      try { recordDeliveryUncertain(attempt, 'doc_only_delivery_outcome_unconfirmed'); } catch { /* Attempt already blocks retries. */ }
+      throw new Error('Delivery outcome uncertain; attempt retained and blocks automatic retry until reconciled.', { cause: error });
+    }
+    let publishedUrlsRecorded = false;
+    let publishedUrlsWarning;
+    try {
+      recordPublishedUrls(config.ledgerDir, { date, idempotencyKey: keyFor(date), urls: plan.publishedUrls });
+      publishedUrlsRecorded = true;
+    } catch (err) {
+      publishedUrlsWarning = err.message;
+    }
+    try {
+      const readback = readBackDocReminder(config, date, accepted, plan, docSync.docUrl);
+      return { ...readback, publishedUrlsRecorded, ...(publishedUrlsWarning ? { publishedUrlsWarning } : {}), docSync };
+    } catch (error) {
+      return {
+        status: 'accepted_readback_pending', date, messageId: accepted.messageId,
+        publishedUrlsRecorded, ...(publishedUrlsWarning ? { publishedUrlsWarning } : {}),
+        docSync, readbackError: error.message, next: 'reconcile only; do not resend',
+      };
+    }
+  }
   // The portable sender's env shebang must select the same already-verified Node.
   const sent=sendDelivery(plan,{authorized:true,env:{...process.env,PATH:path.dirname(config.node.path)+path.delimiter+(process.env.PATH ?? ''),X_DAILY_ALLOW_SEND:'1'},target});
   try {

@@ -229,6 +229,9 @@ export function backfillDailyDoc({
 export function syncDailyDoc({
   config,
   date,
+  markdown,
+  messageId = null,
+  isRevision = false,
   ledgerDir = config?.ledgerDir,
   stateFile = defaultDailyDocStateFile(),
   title = 'Gos X Daily',
@@ -237,11 +240,16 @@ export function syncDailyDoc({
   runCli = cliWithStdin,
 } = {}) {
   if (!validDate(date)) throw new Error('A valid --date YYYY-MM-DD is required');
-  const digests = loadAcceptedDailyDigests(ledgerDir, { days: 1, endDate: date });
-  if (!digests.length) {
-    throw new Error(`No accepted Gos X Daily digest found for ${date}`);
+  let digest;
+  if (typeof markdown === 'string' && markdown.trim()) {
+    digest = { date, markdown, messageId, isRevision };
+  } else {
+    const digests = loadAcceptedDailyDigests(ledgerDir, { days: 1, endDate: date });
+    if (!digests.length) {
+      throw new Error(`No accepted Gos X Daily digest found for ${date}`);
+    }
+    digest = digests[0];
   }
-  const digest = digests[0];
   const formatted = formatDailyDigestForLarkDoc(digest.markdown, date);
   const existing = readState(stateFile);
   const priorDay = existing?.publishedDates?.[date];
@@ -308,6 +316,7 @@ export function syncDailyDoc({
         runCli,
       });
       dayRecord.notifyMessageId = notification.messageId;
+      if (!dayRecord.messageId) dayRecord.messageId = notification.messageId;
       dayRecord.notifiedAt = new Date().toISOString();
       writeState(stateFile, nextState);
     }

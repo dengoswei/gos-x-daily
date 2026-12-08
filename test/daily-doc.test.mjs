@@ -163,3 +163,64 @@ test('syncDailyDoc sends idempotent doc-link reminders and Feishu tasks with non
   assert.equal(calls.filter(args => args[0] === 'im').length, 1);
   assert.equal(calls.filter(args => args[0] === 'task').length, 2);
 });
+
+test('syncDailyDoc accepts direct markdown input without an existing ledger receipt and stays idempotent', t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'daily-doc-direct-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ledgerDir = path.join(root, 'empty-ledger');
+  fs.mkdirSync(ledgerDir);
+  const stateFile = path.join(root, 'daily-doc-state.json');
+  const config = {
+    profile: 'cli_test_app',
+    userId: 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ledgerDir,
+    cli: { path: '/usr/bin/true' },
+  };
+  const markdown = '# X AI 日报 2026-12-08\n\n## Frameworks / Infra\n\n- **Direct sync**：直接同步 Markdown。[原文](https://example.com/direct)';
+  const calls = [];
+  const runCli = (_config, args, opts) => {
+    calls.push({ args, input: opts?.input });
+    if (args[0] === 'docs' && args[1] === '+create') {
+      return { ok: true, data: { document: { document_id: 'doxcnDirect1', url: 'https://example.feishu.cn/docx/doxcnDirect1' } } };
+    }
+    if (args[0] === 'im' && args[1] === '+messages-send') {
+      return { ok: true, data: { message_id: 'om_directnotify1' } };
+    }
+    if (args[0] === 'task' && args[1] === '+create') {
+      return { ok: true, data: { task: { guid: 'direct-task-1', url: 'https://example.feishu.cn/task/direct-task-1' } } };
+    }
+    throw new Error(`Unexpected CLI call: ${args.join(' ')}`);
+  };
+
+  const first = syncDailyDoc({
+    config,
+    date: '2026-12-08',
+    markdown,
+    ledgerDir,
+    stateFile,
+    notify: true,
+    createTask: true,
+    runCli,
+  });
+  assert.equal(first.status, 'doc_created');
+  assert.equal(first.notification.status, 'notified');
+  assert.equal(first.task.status, 'task_created');
+  assert.match(calls[0].input, /^## X AI 日报 2026-12-08/m);
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(saved.publishedDates['2026-12-08'].messageId, 'om_directnotify1');
+
+  const second = syncDailyDoc({
+    config,
+    date: '2026-12-08',
+    markdown,
+    ledgerDir,
+    stateFile,
+    notify: true,
+    createTask: true,
+    runCli,
+  });
+  assert.equal(second.status, 'already_published');
+  assert.equal(second.notification.status, 'already_notified');
+  assert.equal(second.task.status, 'already_created');
+  assert.equal(calls.length, 3);
+});

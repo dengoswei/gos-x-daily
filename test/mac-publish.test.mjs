@@ -134,3 +134,63 @@ test('identity check reads the signed-in user from identities.user and still ref
   assert.equal(f.local(['publish', '--publication', f.publication]).status, 0);
   assert.equal(f.sends().length, 1);
 });
+
+test('deliveryMode doc-only publishes digest to Cloud Doc, sends only doc-link reminder and task, and blocks resend', t => {
+  const f = macHome(t, { deliveryMode: 'doc-only' });
+  const r = f.local(['publish', '--publication', f.publication]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.json.status, 'sent_and_verified');
+  assert.equal(r.json.deliveryMode, 'doc-only');
+  assert.equal(r.json.messageId, sentId);
+  assert.equal(r.json.publishedUrlsRecorded, true);
+  assert.equal(r.json.docSync.status, 'doc_created');
+  assert.equal(r.json.docSync.docUrl, 'https://example.invalid/docx/doxcnsynthdoc');
+  assert.equal(r.json.docSync.notification.status, 'notified');
+  assert.equal(r.json.docSync.task.status, 'task_created');
+
+  assert.deepEqual(f.calls().map(c => c.op), ['auth', '+chat-messages-list', '+create', '+messages-send', '+create', '+messages-mget']);
+  assert.equal(f.sends().length, 1);
+  const reminderContent = f.sends()[0].args[f.sends()[0].args.indexOf('--content') + 1];
+  assert.match(reminderContent, new RegExp(`Gos X Daily 已更新 · ${f.date}`));
+  assert.match(reminderContent, /https:\/\/example\.invalid\/docx\/doxcnsynthdoc/);
+  assert.equal(reminderContent.includes('Synthetic explanation.'), false);
+  assert.equal(reminderContent.includes(`X AI 日报 ${f.date}`), false);
+
+  assert.deepEqual(f.ledgerFiles(), ['.attempt.json', '.plan.json', '.readback.json', '.receipt.json']);
+  assert.equal(JSON.parse(fs.readFileSync(f.prefix + '.receipt.json', 'utf8')).target.deliveryMode, 'doc-only');
+  assert.equal(fs.readFileSync(history(f), 'utf8').trim().split('\n').length, 1);
+  assert.ok(fs.existsSync(path.join(f.home, 'daily-doc-state.json')));
+
+  const again = f.local(['publish', '--publication', f.publication]);
+  assert.equal(again.json.status, 'already_accepted');
+  assert.equal(f.local(['start-run']).json.status, 'already_accepted');
+  const reconciled = f.local(['reconcile', '--date', f.date]);
+  assert.equal(reconciled.status, 0, reconciled.stderr);
+  assert.equal(reconciled.json.status, 'sent_and_verified');
+  assert.equal(reconciled.json.deliveryMode, 'doc-only');
+  assert.equal(f.sends().length, 1);
+});
+
+test('deliveryMode doc-only records uncertain attempt on failure, rejects invalid deliveryMode, and blocks same-day reminder', t => {
+  const fFail = macHome(t, { deliveryMode: 'doc-only' });
+  fFail.stubWith({ send: 'fail' });
+  const rFail = fFail.local(['publish', '--publication', fFail.publication]);
+  assert.notEqual(rFail.status, 0);
+  assert.match(rFail.stderr, /Delivery outcome uncertain; attempt retained/);
+  assert.deepEqual(fFail.ledgerFiles(), ['.attempt.json', '.plan.json', '.uncertain.json']);
+  assert.equal(fs.existsSync(history(fFail)), false);
+  fFail.stubWith({});
+  assert.match(fFail.local(['publish', '--publication', fFail.publication]).stderr, /Prior delivery attempt\/receipt exists/);
+  assert.equal(fFail.local(['reconcile', '--date', fFail.date]).json.status, 'attempt_requires_reconciliation');
+
+  const fBad = macHome(t, { deliveryMode: 'bogus-mode' });
+  assert.match(fBad.local(['doctor']).stderr, /Invalid Mac deployment configuration/);
+
+  const fDup = macHome(t, { deliveryMode: 'doc-only' });
+  fDup.stubWith({ history: [{ message_id: 'om_existingreminder', chat_id: chatId, sender: { id: profile }, content: `Gos X Daily 已更新 · ${fDup.date}` }] });
+  const rDup = fDup.local(['publish', '--publication', fDup.publication]);
+  assert.equal(rDup.status, 0, rDup.stderr);
+  assert.deepEqual(rDup.json, { status: 'already_present_requires_reconciliation', messageIds: ['om_existingreminder'], date: fDup.date });
+  assert.deepEqual(fDup.ledgerFiles(), []);
+  assert.equal(fDup.sends().length, 0);
+});

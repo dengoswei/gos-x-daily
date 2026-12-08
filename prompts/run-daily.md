@@ -110,8 +110,12 @@ Do not independently invoke the legacy prototype orchestration.
 
 `local deliver` owns generation through verified delivery. `local daily` remains
 a generate-only diagnostic command. For an already reviewed publication, use
-`local publish --publication PUBLICATION`. Preserve the canonical ledger and
-reconcile uncertain or accepted-but-unread outcomes before another send.
+`local publish --publication PUBLICATION`. When `mac.local.json` sets
+`deliveryMode: "doc-only"`, `local deliver` / `local publish` syncs the reviewed
+digest directly to the living Feishu Cloud Doc and sends only the doc-link
+reminder + review task instead of sending the full digest body over IM. Preserve
+the canonical ledger and reconcile uncertain or accepted-but-unread outcomes
+before another send.
 
 Return the Feishu message link/ID and a concise outcome, or a precise operational
 failure. Update the automation's private memory with actual run path, coverage
