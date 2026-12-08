@@ -1,7 +1,9 @@
 // The Mac adapter supplies configuration and binds the shared pipeline's editorial result.
 // Selection, enrichment, composition, backlog and telemetry live in run-daily.mjs.
 import fs from 'node:fs';
+import { Agent, request } from 'node:https';
 import path from 'node:path';
+import { text as readText } from 'node:stream/consumers';
 import { runDailyV2, validateV2Digest } from '../../run-daily.mjs';
 import { loadModels } from '../../prototype/run-packets.mjs';
 import { assertCollection, coverageStatusLine } from '../../digest.mjs';
@@ -18,6 +20,50 @@ const geminiEndpoint = 'https://generativelanguage.googleapis.com/v1/interaction
 const isGeminiModel = name => /^gemini-/i.test(String(name ?? ''));
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+
+export function createMacModelFetch(fetchImpl, proxyEnv = process.env) {
+  const proxyUrl = proxyEnv.https_proxy || proxyEnv.HTTPS_PROXY;
+  let geminiAgent;
+  if (proxyUrl) {
+    const proxy = new URL(proxyUrl);
+    if (!['http:', 'https:'].includes(proxy.protocol) || proxy.username || proxy.password ||
+        proxy.pathname !== '/' || proxy.search || proxy.hash) {
+      throw new Error('HTTPS_PROXY must be a credential-free HTTP or HTTPS proxy origin');
+    }
+    if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
+      throw new Error('HTTPS_PROXY requires Node.js with built-in HTTP proxy support for Gemini');
+    }
+    geminiAgent = new Agent({ proxyEnv: {
+      HTTPS_PROXY: proxy.origin, NO_PROXY: proxyEnv.no_proxy || proxyEnv.NO_PROXY || '',
+    } });
+  }
+  return async (url, init) => {
+    if (url === endpoint) {
+      const body = JSON.parse(init.body);
+      return fetchImpl(url, { ...init, redirect: 'error', body: JSON.stringify({ ...body, store: false }) });
+    }
+    if (url !== geminiEndpoint) return fetchImpl(url, init);
+    if (!geminiAgent) return fetchImpl(url, { ...init, redirect: 'error' });
+
+    // Only the Gemini Interactions endpoint uses this agent. https.request
+    // preserves end-to-end TLS through CONNECT and never follows redirects.
+    const { method, headers, body, signal } = init;
+    try {
+      const response = await new Promise((resolve, reject) => {
+        const req = request(url, { agent: geminiAgent, method, signal,
+          headers: { ...headers, 'content-length': Buffer.byteLength(body) } }, resolve);
+        req.on('error', reject);
+        req.end(body);
+      });
+      const raw = await readText(response);
+      const status = response.statusCode;
+      return { status, ok: status >= 200 && status < 300, headers: new Headers(response.headers),
+        text: async () => raw };
+    } catch (error) {
+      throw signal?.reason ?? error;
+    }
+  };
+}
 
 export function selectedEvidence(materials, cited, collectedAt) {
   const records = new Map();
@@ -136,11 +182,13 @@ export function preparePublication(runDir, revisionOf) {
 }
 
 export async function runProductionDaily({ runDir, runsDir, dataDir, ledgerDir, keyFile,
-  screenModel = model, composeModel = model, reviewModel = composeModel, modelsFile: configuredModelsFile, fetchImpl = globalThis.fetch }) {
+  screenModel = model, composeModel = model, reviewModel = composeModel, modelsFile: configuredModelsFile,
+  proxyEnv = process.env, fetchImpl = globalThis.fetch }) {
   const { run, sources, sourcesPath } = frozenApiRun(runsDir, runDir);
   assertCollection(sources);
   const resultPath = path.join(runDir, 'daily-result.json');
   if (fs.existsSync(resultPath)) return read(resultPath);
+  const modelFetch = createMacModelFetch(fetchImpl, proxyEnv);
   const lock = acquireLeaseLock(path.join(runDir, 'daily.lock'));
   const heartbeat = setInterval(() => lock.heartbeat('daily'), 60000);
   heartbeat.unref();
@@ -164,7 +212,7 @@ export async function runProductionDaily({ runDir, runsDir, dataDir, ledgerDir, 
           maxTokensParam: 'max_completion_tokens', reasoningEffort: 'high' };
     const modelsFile = configuredModelsFile ?? path.join(runDir, 'daily-models.json');
     if (!configuredModelsFile) save(modelsFile, { roles: { screen: role(screenModel), compose: role(composeModel), review: role(reviewModel) } });
-    loadModels(modelsFile, ['screen', 'compose', 'review'], [], { fetch: fetchImpl });
+    loadModels(modelsFile, ['screen', 'compose', 'review'], [], { fetch: modelFetch });
     const supplementsPath = path.join(runDir, 'supplements.public.json');
     const supplements = fs.existsSync(supplementsPath) ? read(supplementsPath) : [];
     const result = await runDailyV2({ dataDir, runDir,
@@ -172,18 +220,7 @@ export async function runProductionDaily({ runDir, runsDir, dataDir, ledgerDir, 
       premergedSourcesPath: path.join(runDir, sourcesPath), supplements, modelsFile,
       publishedHistoryFile: path.join(ledgerDir, 'published-urls.jsonl'),
       runtimeHooks: { modelArtifactsDir: path.join(runDir, 'daily-model-artifacts'),
-        resumeModels: true, publicationPending: true,
-        fetch: async (url, init) => {
-          if (url === endpoint) {
-            const body = JSON.parse(init.body);
-            return fetchImpl(endpoint, { ...init, redirect: 'error',
-              body: JSON.stringify({ ...body, store: false }) });
-          }
-          if (url === geminiEndpoint) {
-            return fetchImpl(geminiEndpoint, { ...init, redirect: 'error' });
-          }
-          return fetchImpl(url, init);
-        } },
+        resumeModels: true, publicationPending: true, fetch: modelFetch },
     });
     // The shared v2 reviewer already returned the corrected final prose.
     // Publication packaging is deterministic and adds no second model review.

@@ -253,6 +253,16 @@ function defaultScreencapture(cgWindowId, absPath) {
   execFileSync('/usr/sbin/screencapture', ['-x', '-o', '-t', 'jpg', '-l', String(cgWindowId), absPath]);
 }
 
+// AppleScript only loads an app's .sdef terms (like Dia's `tab` and `execute`) for compile-time literals;
+// dynamic targets compile `tab` as `"\t"` and fail with -1700.
+function appleScriptAppLiteral(browserApp) {
+  const name = String(browserApp ?? '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(name)) {
+    throw new Error(`Invalid browser application name: ${browserApp}`);
+  }
+  return JSON.stringify(name);
+}
+
 export function createAppleEventsBrowserDriver({
   browserApp = 'Dia',
   runDir,
@@ -263,6 +273,7 @@ export function createAppleEventsBrowserDriver({
   clock = Date.now,
   sleep = defaultSleep,
 }) {
+  const appLiteral = appleScriptAppLiteral(browserApp);
   let windowId = null;
   let cgWindowId = null;
   let ownedTabId = null;
@@ -276,15 +287,18 @@ export function createAppleEventsBrowserDriver({
     const wrapped = `(function(){ try { const __res = (function(){ ${jsBody} })(); return JSON.stringify({ __ok: true, value: __res }); } catch (e) { return JSON.stringify({ __ok: false, error: String(e && e.message ? e.message : e) }); } })()`;
     let raw = '';
     try {
-      raw = osascript(`on run argv
-        tell application (item 1 of argv)
-          if (item 4 of argv) is "dia" then
-            return execute tab id (item 3 of argv) of window id (item 2 of argv) javascript (item 5 of argv)
-          else
-            return execute (active tab of window id (item 2 of argv)) javascript (item 5 of argv)
-          end if
+      const script = isDia
+        ? `on run argv
+        tell application ${appLiteral}
+          return execute tab id (item 2 of argv) of window id (item 1 of argv) javascript (item 3 of argv)
         end tell
-      end run`, [browserApp, windowId, ownedTabId, isDia ? 'dia' : 'chromium', wrapped]);
+      end run`
+        : `on run argv
+        tell application ${appLiteral}
+          return execute (active tab of window id (item 1 of argv)) javascript (item 3 of argv)
+        end tell
+      end run`;
+      raw = osascript(script, [windowId, ownedTabId, wrapped]);
     } catch (error) {
       return { ok: false, reason: error.message };
     }
@@ -303,15 +317,18 @@ export function createAppleEventsBrowserDriver({
   const closeTab = tabId => {
     if (!tabId || !windowId) return;
     try {
-      osascript(`on run argv
-        tell application (item 1 of argv)
-          if (item 4 of argv) is "dia" then
-            close tab id (item 3 of argv) of window id (item 2 of argv)
-          else
-            close (first tab of window id (item 2 of argv) whose id is (item 3 of argv))
-          end if
+      const script = isDia
+        ? `on run argv
+        tell application ${appLiteral}
+          close tab id (item 2 of argv) of window id (item 1 of argv)
         end tell
-      end run`, [browserApp, windowId, String(tabId), isDia ? 'dia' : 'chromium']);
+      end run`
+        : `on run argv
+        tell application ${appLiteral}
+          close (first tab of window id (item 1 of argv) whose id is (item 2 of argv))
+        end tell
+      end run`;
+      osascript(script, [windowId, String(tabId)]);
     } catch { /* ignore already closed tab */ }
   };
 
@@ -320,16 +337,16 @@ export function createAppleEventsBrowserDriver({
     const probeUrl = `data:text/html,${encodeURIComponent(`<title>${probeTitle}</title><body>ok</body>`)}`;
     // Never call activate or focus: Dia/macOS keeps user focus on the foreground app while we bind our own background window.
     const created = osascript(`on run argv
-      tell application (item 1 of argv)
+      tell application ${appLiteral}
         set w to make new window
         set initTid to ""
         try
           if (count of tabs of w) > 0 then set initTid to (id of item 1 of (tabs of w)) as text
         end try
-        set probeT to make new tab at end of tabs of w with properties {URL:(item 2 of argv)}
+        set probeT to make new tab at end of tabs of w with properties {URL:(item 1 of argv)}
         return ((id of w) as text) & linefeed & ((id of probeT) as text) & linefeed & initTid
       end tell
-    end run`, [browserApp, probeUrl]);
+    end run`, [probeUrl]);
     const [winLine = '', tabLine = '', initTabLine = ''] = String(created || '').split(/\r?\n/);
     windowId = winLine.trim();
     ownedTabId = tabLine.trim();
@@ -365,12 +382,12 @@ export function createAppleEventsBrowserDriver({
   async function openUrl(targetUrl, { settleMs = 3500, waitSelector = null, maxWaitMs = 22000 } = {}) {
     const prevTabId = ownedTabId;
     const newTabId = osascript(`on run argv
-      tell application (item 1 of argv)
-        set w to window id (item 2 of argv)
-        set newT to make new tab at end of tabs of w with properties {URL:(item 3 of argv)}
+      tell application ${appLiteral}
+        set w to window id (item 1 of argv)
+        set newT to make new tab at end of tabs of w with properties {URL:(item 2 of argv)}
         return (id of newT) as text
       end tell
-    end run`, [browserApp, windowId, targetUrl]);
+    end run`, [windowId, targetUrl]);
     ownedTabId = newTabId;
     if (prevTabId && prevTabId !== newTabId) closeTab(prevTabId);
 
@@ -379,15 +396,18 @@ export function createAppleEventsBrowserDriver({
       await sleep(500);
       let loading = 'true';
       try {
-        loading = osascript(`on run argv
-          tell application (item 1 of argv)
-            if (item 4 of argv) is "dia" then
-              return (loading of tab id (item 3 of argv) of window id (item 2 of argv)) as text
-            else
-              return (loading of active tab of window id (item 2 of argv)) as text
-            end if
+        const script = isDia
+          ? `on run argv
+          tell application ${appLiteral}
+            return (loading of tab id (item 2 of argv) of window id (item 1 of argv)) as text
           end tell
-        end run`, [browserApp, windowId, ownedTabId, isDia ? 'dia' : 'chromium']);
+        end run`
+          : `on run argv
+          tell application ${appLiteral}
+            return (loading of active tab of window id (item 1 of argv)) as text
+          end tell
+        end run`;
+        loading = osascript(script, [windowId, ownedTabId]);
       } catch { /* ignore transient state */ }
       if (loading === 'false') {
         const ready = tryEvalJson('return { readyState: document.readyState, href: location.href };');
@@ -465,10 +485,10 @@ export function createAppleEventsBrowserDriver({
     if (windowId) {
       try {
         osascript(`on run argv
-          tell application (item 1 of argv)
-            close window id (item 2 of argv)
+          tell application ${appLiteral}
+            close window id (item 1 of argv)
           end tell
-        end run`, [browserApp, String(windowId)]);
+        end run`, [String(windowId)]);
       } catch { /* ignore already closed window */ }
     } else {
       closeTab(ownedTabId);

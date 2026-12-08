@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   collectMacRun,
@@ -423,7 +424,7 @@ test('createAppleEventsBrowserDriver opens dedicated background window without a
     osascript: (script, argv) => {
       scripts.push({ script, argv });
       if (script.includes('make new window')) {
-        const m = String(argv[1] || '').match(/gos-xdaily-bg-[a-f0-9]+/);
+        const m = String(argv[0] || '').match(/gos-xdaily-bg-[a-f0-9]+/);
         markerSeen = m ? m[0] : '';
         tabSeq += 1;
         return `win-900\ntab-${tabSeq}\ntab-init`;
@@ -434,12 +435,12 @@ test('createAppleEventsBrowserDriver opens dedicated background window without a
       }
       if (script.includes('loading of tab id')) return 'false';
       if (script.includes('close window id')) {
-        closedWinId = argv[1];
+        closedWinId = argv[0];
         return 'ok';
       }
       if (script.includes('close tab id')) return 'ok';
       if (script.includes('javascript')) {
-        const js = argv[4] || '';
+        const js = argv[2] || '';
         if (js.includes('1 + 1 === 2')) return JSON.stringify({ __ok: true, value: { ok: true, title: markerSeen, ready: 'complete' } });
         if (js.includes('readyState')) return JSON.stringify({ __ok: true, value: { readyState: 'complete', href: 'https://example.com/' } });
         return JSON.stringify({ __ok: true, value: 42 });
@@ -470,6 +471,8 @@ test('createAppleEventsBrowserDriver opens dedicated background window without a
   for (const call of scripts) {
     assert.equal(/\bactivate\b/i.test(call.script), false, `Script must not call activate:\n${call.script}`);
     assert.equal(/\bfocus\b/i.test(call.script), false, `Script must not call focus:\n${call.script}`);
+    assert.ok(call.script.includes('tell application "Dia"'), `Script must use static Dia target:\n${call.script}`);
+    assert.equal(call.script.includes('tell application (item'), false, `Script must not use dynamic target:\n${call.script}`);
   }
 });
 
@@ -598,12 +601,12 @@ function markerDriver(t, { findCgWindowId, screencapture }) {
     clock: () => Date.parse('2026-11-14T02:36:00.000Z'), sleep: async () => {},
     osascript: (script, argv) => {
       if (script.includes('make new window')) {
-        state.probe = String(argv[1]).match(/gos-xdaily-bg-[a-f0-9]+/)[0];
+        state.probe = String(argv[0]).match(/gos-xdaily-bg-[a-f0-9]+/)[0];
         return 'win-1\ntab-1\n';
       }
       if (script.includes('close window id')) { state.closed = true; return 'ok'; }
       if (script.includes('javascript')) {
-        const js = argv[4];
+        const js = argv[2];
         if (js.includes('1 + 1 === 2')) return JSON.stringify({ __ok: true, value: { ok: true, title: state.probe, ready: 'complete' } });
         const set = js.match(/document\.title = ("(?:[^"\\]|\\.)*")/);
         if (set) {
@@ -758,4 +761,69 @@ test('Anthropic Engineering blog pattern covers both /engineering/ and /research
   assert.equal(re.test('/research/constitutional-classifiers'), true);
   assert.equal(re.test('/research/team/alignment'), false);
   assert.equal(re.test('/news/claude-4'), false);
+});
+
+test('createAppleEventsBrowserDriver rejects unsafe browserApp names', t => {
+  const runDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-appname-'));
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  for (const badApp of ['Dia" & do shell script "id', '', 'Dia\nquit']) {
+    assert.throws(
+      () => createAppleEventsBrowserDriver({ browserApp: badApp, runDir, startedAt: '2026-11-14T02:35:00.000Z' }),
+      /Invalid browser application name/,
+    );
+  }
+});
+
+test('Dia AppleScript templates compile cleanly against Dia.app dictionary via osacompile', async t => {
+  if (process.platform !== 'darwin' || !fs.existsSync('/Applications/Dia.app')) {
+    t.skip('Requires macOS with /Applications/Dia.app');
+    return;
+  }
+  const runDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-osacompile-'));
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  const scripts = [];
+  let marker = '';
+  let tabSeq = 0;
+  const driver = createAppleEventsBrowserDriver({
+    browserApp: 'Dia',
+    runDir,
+    startedAt: '2026-11-14T02:35:00.000Z',
+    clock: () => Date.parse('2026-11-14T02:36:00.000Z'),
+    sleep: async () => {},
+    osascript: (script, argv) => {
+      scripts.push(script);
+      if (script.includes('make new window')) {
+        marker = String(argv[0] || '').match(/gos-xdaily-bg-[a-f0-9]+/)?.[0] ?? '';
+        tabSeq += 1;
+        return `win-1\ntab-${tabSeq}\ntab-init`;
+      }
+      if (script.includes('make new tab')) {
+        tabSeq += 1;
+        return `tab-${tabSeq}`;
+      }
+      if (script.includes('loading of tab id')) return 'false';
+      if (script.includes('javascript')) {
+        const js = argv[2] || '';
+        if (js.includes('1 + 1 === 2')) return JSON.stringify({ __ok: true, value: { ok: true, title: marker, ready: 'complete' } });
+        if (js.includes('readyState')) return JSON.stringify({ __ok: true, value: { readyState: 'complete', href: 'https://example.com/' } });
+        return JSON.stringify({ __ok: true, value: 1 });
+      }
+      return 'ok';
+    },
+    findCgWindowId: () => '999',
+    screencapture: () => {},
+  });
+
+  await driver.init();
+  await driver.openUrl('https://example.com/', { settleMs: 1 });
+  await driver.evalJson('return 1;');
+  await driver.close();
+
+  const uniqueScripts = [...new Set(scripts)];
+  assert.equal(uniqueScripts.length, 6);
+  uniqueScripts.forEach((script, idx) => {
+    const outPath = path.join(runDir, `script-${idx}.scpt`);
+    const res = spawnSync('/usr/bin/osacompile', ['-o', outPath, '-e', script], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `osacompile failed for script ${idx}: ${res.stderr}\n${script}`);
+  });
 });
