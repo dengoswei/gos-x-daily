@@ -559,6 +559,15 @@ export function handleCommentEvent(event, {
   };
 }
 
+function resolveBotOpenId(config, runCli) {
+  const botInfo = runCli(config, ['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'], { timeout: 15_000 });
+  const botOpenId = botInfo?.data?.open_id;
+  if (botInfo?.ok !== true || !botOpenId) {
+    throw new Error('Could not resolve bot open_id for comment catch-up');
+  }
+  return botOpenId;
+}
+
 export function catchUpComments({
   config,
   docTokens,
@@ -567,17 +576,14 @@ export function catchUpComments({
   stateFile = defaultCommentStateFile,
   followThread = true,
   model,
+  botOpenId,
   runCli = cliWithStdin,
   runAgy = defaultRunAgy,
   localRoot = weeklyLocalDir,
   onResult,
 } = {}) {
   const docs = allowedDocs ?? resolveAllowedDocs({ docTokens, docStateFile });
-  const botInfo = runCli(config, ['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'], { timeout: 15_000 });
-  const botOpenId = botInfo?.data?.open_id;
-  if (botInfo?.ok !== true || !botOpenId) {
-    throw new Error('Could not resolve bot open_id for comment catch-up');
-  }
+  const resolvedBotOpenId = botOpenId || resolveBotOpenId(config, runCli);
 
   const results = [];
   for (const fileToken of docs) {
@@ -613,24 +619,30 @@ export function catchUpComments({
       if (!lastReply || !lastReply.reply_id || lastReply.user_id !== config.userId) continue;
       if (state.processedReplies[lastReply.reply_id]) continue;
 
-      const mentioned = replyMentionsUser(lastReply, botOpenId);
+      const mentioned = replyMentionsUser(lastReply, resolvedBotOpenId);
       const allowFollow = followThread && Boolean(state.threads[comment.comment_id]?.conversationId);
       if (!mentioned && !allowFollow) continue;
 
-      const res = handleCommentEvent({
-        type: 'drive.notice.comment_add_v1',
-        event_id: `catchup:${lastReply.reply_id}`,
-        reply_id: lastReply.reply_id,
-        file_token: fileToken,
-        file_type: 'docx',
-        comment_id: comment.comment_id,
-        from_open_id: lastReply.user_id,
-        from_user_type: 'user',
-        to_open_id: botOpenId,
-        is_mentioned: mentioned,
-      }, { config, allowedDocs: docs, stateFile, followThread, model, runCli, runAgy, localRoot });
-      onResult?.(res);
-      results.push(res);
+      try {
+        const res = handleCommentEvent({
+          type: 'drive.notice.comment_add_v1',
+          event_id: `catchup:${lastReply.reply_id}`,
+          reply_id: lastReply.reply_id,
+          file_token: fileToken,
+          file_type: 'docx',
+          comment_id: comment.comment_id,
+          from_open_id: lastReply.user_id,
+          from_user_type: 'user',
+          to_open_id: resolvedBotOpenId,
+          is_mentioned: mentioned,
+        }, { config, allowedDocs: docs, stateFile, followThread, model, runCli, runAgy, localRoot });
+        onResult?.(res);
+        results.push(res);
+      } catch (error) {
+        const errRes = { status: 'error', stage: 'catchup', commentId: comment.comment_id, fileToken, error: error.message };
+        onResult?.(errRes);
+        results.push(errRes);
+      }
     }
   }
   return results;
@@ -644,6 +656,7 @@ export async function watchComments({
   followThread = true,
   model,
   once = false,
+  catchUpIntervalMs = 120_000,
   runCli = cliWithStdin,
   runAgy = defaultRunAgy,
   spawnImpl = spawn,
@@ -659,6 +672,9 @@ export async function watchComments({
     throw new Error(`Feishu event subscription blocked for drive.notice.comment_add_v1: ${summary}`);
   }
 
+  const pollIntervalMs = (!once && Number.isFinite(catchUpIntervalMs) && catchUpIntervalMs > 0)
+    ? catchUpIntervalMs
+    : 0;
   const args = ['--profile', config.profile, 'event', 'consume', 'drive.notice.comment_add_v1', '--as', 'bot'];
   if (once) args.push('--max-events', '1');
   const child = spawnImpl(config.cli.path, args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -666,23 +682,61 @@ export async function watchComments({
   let queue = Promise.resolve();
   let stderr = '';
   let readyEmitted = false;
+  let cachedBotOpenId;
+  let catchUpTimer = null;
+  let stopped = false;
+
+  const clearCatchUpTimer = () => {
+    if (catchUpTimer) {
+      clearTimeout(catchUpTimer);
+      catchUpTimer = null;
+    }
+  };
+  const scheduleNextCatchUp = () => {
+    if (stopped || pollIntervalMs <= 0) return;
+    clearCatchUpTimer();
+    catchUpTimer = setTimeout(enqueueCatchUp, pollIntervalMs);
+    catchUpTimer.unref?.();
+  };
+  const enqueueCatchUp = () => {
+    queue = queue.then(() => {
+      if (stopped) return;
+      try {
+        if (!cachedBotOpenId) {
+          cachedBotOpenId = resolveBotOpenId(config, runCli);
+        }
+        catchUpComments({
+          config,
+          allowedDocs,
+          stateFile,
+          followThread,
+          model,
+          botOpenId: cachedBotOpenId,
+          runCli,
+          runAgy,
+          onResult,
+        });
+      } catch (error) {
+        onResult({ status: 'error', stage: 'catchup', error: error.message });
+      } finally {
+        scheduleNextCatchUp();
+      }
+    });
+  };
+
   child.stderr.on('data', chunk => {
     const text = chunk.toString('utf8');
     stderr = (stderr + text).slice(-8192);
     if (!readyEmitted && stderr.includes('[event] ready')) {
       readyEmitted = true;
       onResult({ status: 'listening', eventKey: 'drive.notice.comment_add_v1', docs: [...allowedDocs] });
-      queue = queue.then(() => {
-        try {
-          catchUpComments({ config, allowedDocs, stateFile, followThread, model, runCli, runAgy, onResult });
-        } catch (error) {
-          onResult({ status: 'error', stage: 'catchup', error: error.message });
-        }
-      });
+      enqueueCatchUp();
     }
   });
 
   const shutdown = () => {
+    stopped = true;
+    clearCatchUpTimer();
     try { child.stdin?.end(); } catch { /* ignore */ }
   };
   process.on('SIGINT', shutdown);
@@ -709,6 +763,8 @@ export async function watchComments({
       child.on('close', exitCode => resolve(exitCode ?? 1));
     });
   } finally {
+    stopped = true;
+    clearCatchUpTimer();
     process.off('SIGINT', shutdown);
     process.off('SIGTERM', shutdown);
     rl.close();

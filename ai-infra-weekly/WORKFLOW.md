@@ -144,4 +144,7 @@ comments mentioning the bot are answered in-place by Antigravity (`agy`):
    with `agy --mode plan` and `drive +add-reply`. Initial
    turns use item-scoped doc excerpts (preferring `docs +fetch --scope keyword`),
    follow-up turns send delta-only replies into the existing `--conversation`, and
-   `/eli5` / `/show-me` skill meta is embedded on demand.
+   `/eli5` / `/show-me` skill meta is embedded on demand. `watch-comments` also
+   runs periodic `catchUpComments` sweeps (default every 120 s; override with
+   `--catchup-interval <seconds>`, `0` to disable) to recover comments missed
+   across WebSocket disconnects.

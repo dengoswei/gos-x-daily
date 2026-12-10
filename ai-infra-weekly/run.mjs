@@ -104,15 +104,22 @@ export async function main(args = process.argv.slice(2)) {
     const docTokens = [];
     let model;
     let once = false;
+    let catchUpIntervalMs;
     for (let i = 1; i < args.length; i++) {
       if (args[i] === '--doc' && args[i + 1]) docTokens.push(args[++i]);
       else if (args[i] === '--model' && args[i + 1]) model = args[++i];
       else if (args[i] === '--once' && command === 'watch-comments') once = true;
-      else throw new Error(`Unknown ${command} argument: ${args[i]}`);
+      else if (args[i] === '--catchup-interval' && command === 'watch-comments' && args[i + 1] !== undefined) {
+        const seconds = Number(args[++i]);
+        if (!Number.isFinite(seconds) || seconds < 0) {
+          throw new Error(`Invalid --catchup-interval seconds: ${args[i]}`);
+        }
+        catchUpIntervalMs = Math.round(seconds * 1000);
+      } else throw new Error(`Unknown ${command} argument: ${args[i]}`);
     }
     const config = loadLocalConfig();
     if (command === 'sync-comments') return { status: 'synced', results: catchUpComments({ config, docTokens, model }) };
-    return watchComments({ config, docTokens, model, once });
+    return watchComments({ config, docTokens, model, once, ...(catchUpIntervalMs !== undefined ? { catchUpIntervalMs } : {}) });
   }
   if ((command === 'deliver' || command === 'dry-run') && args.length === 3) {
     const preview = previewReport(readJson(input));

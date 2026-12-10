@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { collectReleases } from '../ai-infra-weekly/collect.mjs';
 import {
@@ -13,10 +15,11 @@ import {
   extractDocTitle,
   handleCommentEvent,
   replyMentionsUser,
+  watchComments,
 } from '../ai-infra-weekly/comment-bridge.mjs';
 import { publishWeeklyDoc, renderWeeklyDocMarkdown } from '../ai-infra-weekly/doc.mjs';
 import { completedWeek, previewReport, roster } from '../ai-infra-weekly/report.mjs';
-import { deliverReport } from '../ai-infra-weekly/run.mjs';
+import { deliverReport, main as weeklyMain } from '../ai-infra-weekly/run.mjs';
 import { initializeDeliveryLedger } from '../delivery-ledger.mjs';
 import { normalizedReadback } from '../deployment/mac/transport.mjs';
 
@@ -724,4 +727,249 @@ test('Gos X Daily doc comments detect docTitle, skip weekly releases.json, use k
   const followup = buildFollowupPrompt({ newReplies: [{ text: '继续解释下细节' }] });
   assert.match(followup, /继续解释下细节/);
   assert.doesNotMatch(followup, /\[文档相关正文节选\]/);
+});
+
+function createFakeConsumeChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin.on('finish', () => {
+    child.stdout.end();
+    child.stderr.end();
+    child.emit('close', 0);
+  });
+  return child;
+}
+
+test('watchComments runs periodic catchUpComments sweeps, caches bot info, and deduplicates late WS events', async t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'infra-watch-periodic-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, 'comment-state.json');
+  const ownerId = 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const botId = 'ou_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const config = { profile: 'cli_test_app', userId: ownerId, cli: { path: '/usr/bin/true' } };
+  const allowedDocs = new Set(['doxcnWeekly1']);
+  const docStateFile = path.join(root, 'doc-state.json');
+  fs.writeFileSync(docStateFile, JSON.stringify({ docToken: 'doxcnWeekly1' }));
+
+  const commentsData = [];
+  let botInfoCalls = 0;
+  const addedReplies = [];
+  const runAgy = ({ conversationId }) => ({
+    conversationId: conversationId ?? 'conv-periodic-1',
+    response: '已通过定期兜底补拉回复。',
+  });
+  const runCli = (_config, args) => {
+    if (args[0] === 'event' && args.includes('--dry-run')) {
+      return { ok: true, data: { decision: { status: 'ready' } } };
+    }
+    if (args[0] === 'api' && args[2] === '/open-apis/bot/v3/info') {
+      botInfoCalls += 1;
+      return { ok: true, data: { open_id: botId } };
+    }
+    if (args[1] === '+list-comments') {
+      return { ok: true, data: { items: commentsData, has_more: false } };
+    }
+    if (args[1] === '+list-replies') {
+      const commentId = args[args.indexOf('--comment-id') + 1];
+      const match = commentsData.find(item => item.comment_id === commentId);
+      return { ok: true, data: { items: match?.reply_list?.replies ?? [] } };
+    }
+    if (args[1] === '+fetch') {
+      return { ok: true, data: { document: { title: 'AI Infra Weekly Progress' }, content: '## 2026-12-07 至 2026-12-13' } };
+    }
+    if (args[1] === '+add-reply') {
+      addedReplies.push(args);
+      return { ok: true, data: { reply_id: 'rep_bot_periodic' } };
+    }
+    throw new Error(`Unexpected CLI call: ${args.join(' ')}`);
+  };
+
+  let fakeChild;
+  const results = [];
+  const watchPromise = watchComments({
+    config,
+    docTokens: ['doxcnWeekly1'],
+    docStateFile,
+    stateFile,
+    catchUpIntervalMs: 30,
+    runCli,
+    runAgy,
+    spawnImpl: () => {
+      fakeChild = createFakeConsumeChild();
+      return fakeChild;
+    },
+    onResult: res => results.push(res),
+  });
+
+  // Trigger initial [event] ready and verify startup sweep runs with 0 pending comments.
+  fakeChild.stderr.write('[event] ready\n');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(botInfoCalls, 1);
+
+  // Simulate a comment created during a silent WS drop (never pushed over stdout).
+  commentsData.push({
+    comment_id: 'c_missed_ws',
+    is_whole: false,
+    is_solved: false,
+    quote: '一条掉线窗口内新增的划词评论',
+    reply_list: {
+      replies: [{
+        reply_id: 'rep_missed_1',
+        user_id: ownerId,
+        content: { elements: [{ type: 'person', person: { user_id: botId } }, { type: 'text_run', text_run: { text: ' 解释一下' } }] },
+      }],
+    },
+  });
+
+  // Wait for periodic catchUpComments sweep to pick it up.
+  const deadline = Date.now() + 2000;
+  while (addedReplies.length === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(addedReplies.length, 1);
+  assert.equal(botInfoCalls, 1);
+
+  // If the same WS event arrives later, it should be ignored as duplicate_reply.
+  fakeChild.stdout.write(JSON.stringify({
+    type: 'drive.notice.comment_add_v1',
+    event_id: 'evt_late_dup',
+    reply_id: 'rep_missed_1',
+    file_token: 'doxcnWeekly1',
+    file_type: 'docx',
+    comment_id: 'c_missed_ws',
+    from_open_id: ownerId,
+    from_user_type: 'user',
+    to_open_id: botId,
+    is_mentioned: true,
+  }) + '\n');
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  fakeChild.stdin.end();
+  const stopResult = await watchPromise;
+  assert.deepEqual(stopResult, { status: 'stopped', code: 0 });
+  assert.equal(addedReplies.length, 1);
+  assert.ok(results.some(item => item.status === 'listening'));
+  assert.ok(results.some(item => item.status === 'replied' && item.commentId === 'c_missed_ws'));
+  assert.ok(results.some(item => item.status === 'ignored' && item.reason === 'duplicate_reply'));
+  assert.equal(allowedDocs.size, 1);
+});
+
+test('watchComments disables periodic catch-up when catchUpIntervalMs is 0 or once is true, and CLI validates interval', async t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'infra-watch-nopoll-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, 'comment-state.json');
+  const ownerId = 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const botId = 'ou_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const config = { profile: 'cli_test_app', userId: ownerId, cli: { path: '/usr/bin/true' } };
+
+  for (const opts of [{ catchUpIntervalMs: 0, once: false }, { catchUpIntervalMs: 25, once: true }]) {
+    let listCalls = 0;
+    let fakeChild;
+    const promise = watchComments({
+      config,
+      docTokens: ['doxcnWeekly1'],
+      stateFile,
+      ...opts,
+      runCli: (_config, args) => {
+        if (args[0] === 'event' && args.includes('--dry-run')) return { ok: true, data: { decision: { status: 'ready' } } };
+        if (args[0] === 'api' && args[2] === '/open-apis/bot/v3/info') return { ok: true, data: { open_id: botId } };
+        if (args[1] === '+list-comments') {
+          listCalls += 1;
+          return { ok: true, data: { items: [], has_more: false } };
+        }
+        throw new Error(`Unexpected CLI call: ${args.join(' ')}`);
+      },
+      spawnImpl: () => {
+        fakeChild = createFakeConsumeChild();
+        return fakeChild;
+      },
+      onResult: () => {},
+    });
+    fakeChild.stderr.write('[event] ready\n');
+    await new Promise(resolve => setTimeout(resolve, 90));
+    fakeChild.stdin.end();
+    await promise;
+    assert.equal(listCalls, 1);
+  }
+
+  await assert.rejects(
+    () => weeklyMain(['watch-comments', '--catchup-interval', '-5']),
+    /Invalid --catchup-interval seconds/,
+  );
+});
+
+test('catchUpComments isolates per-comment errors and continues answering subsequent comments', t => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'infra-catchup-isolate-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateFile = path.join(root, 'comment-state.json');
+  const ownerId = 'ou_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const botId = 'ou_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const config = { profile: 'cli_test_app', userId: ownerId, cli: { path: '/usr/bin/true' } };
+  const allowedDocs = new Set(['doxcnWeekly1']);
+
+  const commentsData = [
+    {
+      comment_id: 'c_fail_first',
+      is_whole: false,
+      is_solved: false,
+      quote: '第一条会失败的划词',
+      reply_list: {
+        replies: [{
+          reply_id: 'rep_fail_1',
+          user_id: ownerId,
+          content: { elements: [{ type: 'person', person: { user_id: botId } }, { type: 'text_run', text_run: { text: ' 问题1' } }] },
+        }],
+      },
+    },
+    {
+      comment_id: 'c_succeed_second',
+      is_whole: false,
+      is_solved: false,
+      quote: '第二条应继续成功的划词',
+      reply_list: {
+        replies: [{
+          reply_id: 'rep_ok_2',
+          user_id: ownerId,
+          content: { elements: [{ type: 'person', person: { user_id: botId } }, { type: 'text_run', text_run: { text: ' 问题2' } }] },
+        }],
+      },
+    },
+  ];
+
+  const addedReplies = [];
+  const results = catchUpComments({
+    config,
+    allowedDocs,
+    stateFile,
+    runCli: (_config, args) => {
+      if (args[0] === 'api' && args[2] === '/open-apis/bot/v3/info') return { ok: true, data: { open_id: botId } };
+      if (args[1] === '+list-comments') return { ok: true, data: { items: commentsData, has_more: false } };
+      if (args[1] === '+list-replies') {
+        const cid = args[args.indexOf('--comment-id') + 1];
+        return { ok: true, data: { items: commentsData.find(c => c.comment_id === cid)?.reply_list?.replies ?? [] } };
+      }
+      if (args[1] === '+fetch') return { ok: true, data: { document: { title: 'AI Infra Weekly Progress' }, content: '正文' } };
+      if (args[1] === '+add-reply') {
+        addedReplies.push(args);
+        return { ok: true, data: { reply_id: 'rep_bot_2' } };
+      }
+      throw new Error(`Unexpected CLI call: ${args.join(' ')}`);
+    },
+    runAgy: ({ prompt }) => {
+      if (prompt.includes('第一条会失败的划词')) throw new Error('Antigravity execution failed (1): timed out');
+      return { conversationId: 'conv-ok-2', response: '第二条成功回复。' };
+    },
+    localRoot: root,
+  });
+
+  assert.equal(results.length, 2);
+  assert.equal(results[0].status, 'error');
+  assert.equal(results[0].stage, 'catchup');
+  assert.equal(results[0].commentId, 'c_fail_first');
+  assert.match(results[0].error, /timed out/);
+  assert.equal(results[1].status, 'replied');
+  assert.equal(results[1].commentId, 'c_succeed_second');
+  assert.equal(addedReplies.length, 1);
 });
