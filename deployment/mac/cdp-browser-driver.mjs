@@ -20,16 +20,21 @@ export function loopbackCdpEndpoint(raw) {
 }
 
 // Shared by every driver so evidence entries have one shape and one timestamp rule.
-export function recordScreenshotEvidence(evidence, { runDir, id, url, startedAt, clock, capture }) {
+export function recordBrowserEvidence(evidence, { runDir, id, kind = 'screenshot', ext = 'jpg', url, startedAt, clock, capture }) {
   if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) throw new Error(`Invalid evidence ID: ${id}`);
-  const relPath = `evidence/${id}.jpg`;
+  if (!/^[a-z0-9]+(?:\.[a-z0-9]+)?$/i.test(ext)) throw new Error(`Invalid evidence extension: ${ext}`);
+  const relPath = `evidence/${id}.${ext}`;
   const absPath = path.join(runDir, relPath);
   capture(absPath);
   const sha256 = createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
   const capturedAt = new Date(Math.max(clock(), Date.parse(startedAt) + 1000)).toISOString();
-  const entry = { id, kind: 'screenshot', url, capturedAt, path: relPath, sha256 };
+  const entry = { id, kind, url, capturedAt, path: relPath, sha256 };
   evidence.push(entry);
   return entry;
+}
+
+export function recordScreenshotEvidence(evidence, opts) {
+  return recordBrowserEvidence(evidence, { ...opts, kind: 'screenshot', ext: 'jpg' });
 }
 
 export function createCdpBrowserDriver({

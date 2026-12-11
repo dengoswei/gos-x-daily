@@ -7,6 +7,7 @@ import { freshWindow, validateWatchProfiles, defaultWatchProfiles } from './runt
 import { mergeItems, auditDeepLinks } from './feed.mjs';
 import { extractThreadDiscoveries } from './thread-discovery.mjs';
 
+export const BROWSER_EVIDENCE_KINDS = new Set(['screenshot', 'dom_snapshot']);
 const failures = new Set(['login_required', 'page_error', 'not_available']);
 const stamp = value => {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) throw new Error('Expected an explicit ISO timestamp with timezone');
@@ -47,7 +48,7 @@ export function collectionFromBrowserArtifacts(runtime, bundle) {
   const evidence = new Map();
   for (const entry of bundle.evidence ?? []) {
     if (!/^[a-zA-Z0-9-]{1,100}$/.test(entry.id ?? '') || evidence.has(entry.id)) throw new Error('Missing or duplicate evidence ID');
-    if (entry.kind !== 'screenshot' || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? '')) throw new Error('Each evidence entry needs screenshot kind and SHA-256');
+    if (!BROWSER_EVIDENCE_KINDS.has(entry.kind) || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? '')) throw new Error('Each evidence entry needs screenshot or dom_snapshot kind and SHA-256');
     const at = stamp(entry.capturedAt);
     if (Date.parse(at) < Date.parse(startedAt) || Date.parse(at) > Date.parse(capturedAt)) throw new Error('Evidence timestamp lies outside this capture run');
     evidence.set(entry.id, { ...entry, capturedAt: at, url: https(entry.url).href });

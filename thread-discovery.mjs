@@ -1,5 +1,6 @@
 // Offline, versioned thread/quote discovery. Observations are not semantic proof.
 // Never filters by author, never claims interval coverage, never fetches URLs.
+import { BROWSER_EVIDENCE_KINDS } from './browser-artifacts.mjs';
 const ownObject = (value, fields, label) => {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new Error(`Invalid ${label} object`);
@@ -66,7 +67,7 @@ export function extractThreadDiscoveries(input, { evidenceFor, window }) {
     ownObject(page, ['evidenceId', 'items'], 'thread page');
     const evidenceId = nonempty(page.evidenceId, 'thread evidence ID');
     const evidence = evidenceFor(evidenceId, isXStatus);
-    if (!evidence || evidence.kind !== 'screenshot' || !/^[a-f0-9]{64}$/.test(evidence.sha256 ?? '')) throw new Error('Thread page requires screenshot evidence');
+    if (!evidence || !BROWSER_EVIDENCE_KINDS.has(evidence.kind) || !/^[a-f0-9]{64}$/.test(evidence.sha256 ?? '')) throw new Error('Thread page requires screenshot or dom_snapshot evidence');
     const observedAt = iso(evidence.capturedAt), threadUrl = statusUrl(evidence.url);
     for (const [itemIndex, raw] of array(page.items, 'thread items').entries()) {
       ownObject(raw, ['url', 'text', 'publishedAt', 'links', 'quotedPosts', 'unresolvedReferences'], 'thread item');

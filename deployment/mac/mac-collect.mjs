@@ -13,7 +13,7 @@ import { fetchFeeds } from '../../tools/fetch-feeds.mjs';
 import { collectionFromBrowserArtifacts, verifyEvidenceFiles } from '../../browser-artifacts.mjs';
 import { main as runCli } from '../../cli.mjs';
 import { readApiKey } from './openai-draft.mjs';
-import { createCdpBrowserDriver, recordScreenshotEvidence, loopbackCdpEndpoint, DEFAULT_CDP_ENDPOINT } from './cdp-browser-driver.mjs';
+import { createCdpBrowserDriver, recordBrowserEvidence, recordScreenshotEvidence, loopbackCdpEndpoint, DEFAULT_CDP_ENDPOINT } from './cdp-browser-driver.mjs';
 import { assertCollectionAllowed } from '../../runtime.mjs';
 
 const CAPTURE_WINDOW_GUARD_MS = 115 * 60 * 1000;
@@ -267,12 +267,16 @@ export function createAppleEventsBrowserDriver({
   browserApp = 'Dia',
   runDir,
   startedAt,
+  evidenceMode = 'dom_snapshot',
   osascript = defaultOsascript,
   findCgWindowId = defaultFindCgWindowId,
   screencapture = defaultScreencapture,
   clock = Date.now,
   sleep = defaultSleep,
 }) {
+  if (!['dom_snapshot', 'screenshot'].includes(evidenceMode)) {
+    throw new Error(`Unsupported evidence mode: ${evidenceMode}`);
+  }
   const appLiteral = appleScriptAppLiteral(browserApp);
   let windowId = null;
   let cgWindowId = null;
@@ -371,11 +375,13 @@ export function createAppleEventsBrowserDriver({
         : 'Enable View > Developer > Allow JavaScript from Apple Events';
       throw new Error(`${browserApp} Apple Events JavaScript execution failed (${probe.reason}). ${hint}.`);
     }
-    await sleep(200);
-    cgWindowId = findCgWindowId(browserApp, probeTitle);
-    if (!cgWindowId) {
-      await close();
-      throw new Error(`No capturable background window found for ${browserApp}. Verify Screen Recording permission.`);
+    if (evidenceMode === 'screenshot') {
+      await sleep(200);
+      cgWindowId = findCgWindowId(browserApp, probeTitle);
+      if (!cgWindowId) {
+        await close();
+        throw new Error(`No capturable background window found for ${browserApp}. Verify Screen Recording permission.`);
+      }
     }
   }
 
@@ -458,8 +464,11 @@ export function createAppleEventsBrowserDriver({
     const tmpPath = path.join(runDir, `.tmp-cua-${randomBytes(4).toString('hex')}.jpg`);
     try {
       try {
-        screencapture(cgWindowId, tmpPath);
-      } catch {
+        if (cgWindowId) screencapture(cgWindowId, tmpPath);
+        else screencapture(await rebindCgWindowId(), tmpPath);
+      } catch (err) {
+        if (evidenceMode === 'dom_snapshot') return null;
+        if (!cgWindowId) throw err;
         screencapture(await rebindCgWindowId(), tmpPath);
       }
       return fs.readFileSync(tmpPath).toString('base64');
@@ -470,6 +479,36 @@ export function createAppleEventsBrowserDriver({
 
   async function screenshot(id, urlForManifest) {
     if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) throw new Error(`Invalid evidence ID: ${id}`);
+    if (evidenceMode === 'dom_snapshot') {
+      const snap = await evalJson(`
+        const raw = (document.body ? document.body.innerText : '') || '';
+        return {
+          href: location.href,
+          title: String(document.title || '').slice(0, 500),
+          textLength: raw.length,
+          text: raw.trim().slice(0, 32000),
+        };
+      `);
+      return recordBrowserEvidence(evidence, {
+        runDir,
+        id,
+        kind: 'dom_snapshot',
+        ext: 'dom.json',
+        url: urlForManifest,
+        startedAt,
+        clock,
+        capture: absPath => fs.writeFileSync(absPath, JSON.stringify({
+          schemaVersion: 1,
+          kind: 'dom_snapshot',
+          id,
+          url: urlForManifest,
+          observedHref: snap?.href ?? null,
+          title: snap?.title ?? '',
+          textLength: Number(snap?.textLength ?? 0),
+          text: String(snap?.text ?? ''),
+        }, null, 2) + '\n', { mode: 0o600 }),
+      });
+    }
     await sleep(200);
     const absPath = path.join(runDir, `evidence/${id}.jpg`);
     try {
@@ -1398,6 +1437,7 @@ export async function collectMacRun({
   runDir,
   backend = defaultBackend(),
   browserApp = 'Dia',
+  evidenceMode = 'dom_snapshot',
   cdpEndpoint = DEFAULT_CDP_ENDPOINT,
   codexBin = 'codex',
   maxFollowingPages = 14,
@@ -1456,6 +1496,7 @@ export async function collectMacRun({
           browserApp,
           runDir: realRunDir,
           startedAt,
+          evidenceMode,
           osascript: deps.osascript,
           findCgWindowId: deps.findCgWindowId,
           screencapture: deps.screencapture,

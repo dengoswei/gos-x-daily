@@ -53,8 +53,15 @@ export function coverageStatusLine(collection) {
   if (known.filterDrops + known.deepReadBacklog > known.observedLinks || known.deepReadFailures > known.deepReadBacklog) throw new Error('Inconsistent coverage candidate accounting');
   if (collection.provenance?.transport === 'gos-supported-browser' && recent === 24 && full === 48) {
     if (!Number.isSafeInteger(known.observedPosts) || known.observedPosts < 0) throw new Error('Invalid coverage observed post count');
-    const screenshots = (Array.isArray(collection.provenance.evidence) ? collection.provenance.evidence : []).filter(entry => entry?.kind === 'screenshot').length;
-    return `采集完整性：本期为浏览器截图抽样（${screenshots} 张截图），未做区间遍历，近24小时与近48小时覆盖均未验证；滚动覆盖账本累计观察 ${known.observedPosts} 条帖子、链接 ${known.observedLinks} 个，规则过滤 ${known.filterDrops} 个，待深读 ${known.deepReadBacklog} 个（其中失败 ${known.deepReadFailures} 个）。未看到的帖子数未知。`;
+    const evidenceList = Array.isArray(collection.provenance.evidence) ? collection.provenance.evidence : [];
+    const screenshots = evidenceList.filter(entry => entry?.kind === 'screenshot').length;
+    const domSnapshots = evidenceList.filter(entry => entry?.kind === 'dom_snapshot').length;
+    const samplingLabel = domSnapshots === 0
+      ? `浏览器截图抽样（${screenshots} 张截图）`
+      : screenshots === 0
+        ? `浏览器页面快照抽样（${domSnapshots} 份 DOM 快照）`
+        : `浏览器页面抽样（${screenshots} 张截图、${domSnapshots} 份 DOM 快照）`;
+    return `采集完整性：本期为${samplingLabel}，未做区间遍历，近24小时与近48小时覆盖均未验证；滚动覆盖账本累计观察 ${known.observedPosts} 条帖子、链接 ${known.observedLinks} 个，规则过滤 ${known.filterDrops} 个，待深读 ${known.deepReadBacklog} 个（其中失败 ${known.deepReadFailures} 个）。未看到的帖子数未知。`;
   }
   return `采集完整性：近24小时有 ${recent.toFixed(2)} 小时、近48小时有 ${full.toFixed(2)} 小时未验证扫描；滚动覆盖账本累计观察链接 ${known.observedLinks} 个，规则过滤 ${known.filterDrops} 个，待深读 ${known.deepReadBacklog} 个（其中失败 ${known.deepReadFailures} 个）。未看到的帖子数未知，已扫描也不保证全量。`;
 }

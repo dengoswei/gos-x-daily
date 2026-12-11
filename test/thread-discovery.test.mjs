@@ -134,3 +134,17 @@ test('standalone extractor always reports discovery-only incomplete coverage and
   Object.defineProperty(bad.pages[0].items[0], 'text', { get() { throw new Error('getter must never run'); } });
   assert.throws(() => extractThreadDiscoveries(bad, options), /Unsupported thread item field/);
 });
+
+test('thread discovery accepts dom_snapshot evidence and rejects unsupported kinds', () => {
+  const domBundle = fixture();
+  domBundle.evidence = domBundle.evidence.map(entry => ({ ...entry, kind: 'dom_snapshot', path: entry.path.replace('.png', '.dom.json') }));
+  const result = convert(domBundle);
+  assert.equal(result.stats.threadObservations, 2);
+  assert.equal(result.provenance.evidence.find(e => e.id === 'thread').kind, 'dom_snapshot');
+
+  const options = {
+    evidenceFor: () => ({ id: 'thread', kind: 'html', url: 'https://x.com/root_author/status/200', capturedAt, sha256 }),
+    window: { start: '2026-10-28T03:00:00Z', end: '2026-10-30T03:00:00Z' },
+  };
+  assert.throws(() => extractThreadDiscoveries(discovery(), options), /screenshot or dom_snapshot evidence/);
+});

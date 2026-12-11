@@ -14,6 +14,7 @@ import {
   validateGmailConfig,
 } from '../deployment/mac/mac-collect.mjs';
 import { macHome } from './helpers/mac-fixture.mjs';
+import { buildReviewSnapshot } from '../review.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
@@ -419,6 +420,7 @@ test('createAppleEventsBrowserDriver opens dedicated background window without a
     browserApp: 'Dia',
     runDir,
     startedAt: '2026-11-14T02:35:00.000Z',
+    evidenceMode: 'screenshot',
     clock: () => Date.parse('2026-11-14T02:36:00.000Z'),
     sleep: async () => {},
     osascript: (script, argv) => {
@@ -597,7 +599,7 @@ function markerDriver(t, { findCgWindowId, screencapture }) {
   t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
   const state = { probe: '', title: 'User Visible Page Title', closed: false, titles: [] };
   const driver = createAppleEventsBrowserDriver({
-    browserApp: 'Dia', runDir, startedAt: '2026-11-14T02:35:00.000Z',
+    browserApp: 'Dia', runDir, startedAt: '2026-11-14T02:35:00.000Z', evidenceMode: 'screenshot',
     clock: () => Date.parse('2026-11-14T02:36:00.000Z'), sleep: async () => {},
     osascript: (script, argv) => {
       if (script.includes('make new window')) {
@@ -788,6 +790,7 @@ test('Dia AppleScript templates compile cleanly against Dia.app dictionary via o
     browserApp: 'Dia',
     runDir,
     startedAt: '2026-11-14T02:35:00.000Z',
+    evidenceMode: 'screenshot',
     clock: () => Date.parse('2026-11-14T02:36:00.000Z'),
     sleep: async () => {},
     osascript: (script, argv) => {
@@ -826,4 +829,93 @@ test('Dia AppleScript templates compile cleanly against Dia.app dictionary via o
     const res = spawnSync('/usr/bin/osacompile', ['-o', outPath, '-e', script], { encoding: 'utf8' });
     assert.equal(res.status, 0, `osacompile failed for script ${idx}: ${res.stderr}\n${script}`);
   });
+});
+
+test('apple-events defaults to dom_snapshot without calling findCgWindowId or screencapture and degrades captureViewBase64 cleanly', async t => {
+  const runDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-dom-driver-'));
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  let marker = '';
+  let tabSeq = 0;
+  const driver = createAppleEventsBrowserDriver({
+    browserApp: 'Dia',
+    runDir,
+    startedAt: '2026-11-14T02:35:00.000Z',
+    clock: () => Date.parse('2026-11-14T02:36:00.000Z'),
+    sleep: async () => {},
+    osascript: (script, argv) => {
+      if (script.includes('make new window')) {
+        marker = String(argv[0] || '').match(/gos-xdaily-bg-[a-f0-9]+/)?.[0] ?? '';
+        tabSeq += 1;
+        return `win-1\ntab-${tabSeq}\ntab-init`;
+      }
+      if (script.includes('make new tab')) { tabSeq += 1; return `tab-${tabSeq}`; }
+      if (script.includes('loading of tab id')) return 'false';
+      if (script.includes('javascript')) {
+        const js = argv[2] || '';
+        if (js.includes('1 + 1 === 2')) return JSON.stringify({ __ok: true, value: { ok: true, title: marker, ready: 'complete' } });
+        if (js.includes('readyState')) return JSON.stringify({ __ok: true, value: { readyState: 'complete', href: 'https://x.com/home' } });
+        if (js.includes('textLength')) {
+          return JSON.stringify({ __ok: true, value: { href: 'https://x.com/home', title: 'Home / X', textLength: 21, text: 'SYNTHETIC dom content' } });
+        }
+        return JSON.stringify({ __ok: true, value: true });
+      }
+      return 'ok';
+    },
+    findCgWindowId: () => { throw new Error('findCgWindowId must not run in dom_snapshot mode'); },
+    screencapture: () => { throw new Error('screencapture failed on locked screen'); },
+  });
+
+  await driver.init();
+  await driver.openUrl('https://x.com/home', { settleMs: 1 });
+  const entry = await driver.screenshot('xFollowing-01', 'https://x.com/home');
+  assert.equal(entry.kind, 'dom_snapshot');
+  assert.equal(entry.path, 'evidence/xFollowing-01.dom.json');
+  const savedBytes = fs.readFileSync(path.join(runDir, entry.path));
+  assert.equal(sha256(savedBytes), entry.sha256);
+  const parsed = JSON.parse(savedBytes.toString('utf8'));
+  assert.equal(parsed.text, 'SYNTHETIC dom content');
+  assert.equal(parsed.observedHref, 'https://x.com/home');
+  assert.equal(await driver.captureViewBase64(), null);
+  await driver.close();
+});
+
+test('collectMacRun end-to-end with dom_snapshot evidence passes import and buildReviewSnapshot', async t => {
+  const f = makeCollectRunFixture(t, { karpathyTime: '2026-11-14T01:30:00.000Z' });
+  const domBrowser = {
+    ...f.browser,
+    async captureViewBase64() { return null; },
+    async screenshot(id, url) {
+      if (url.includes('mail.google.com')) throw new Error('Must never capture private Gmail');
+      const rel = `evidence/${id}.dom.json`;
+      const payload = JSON.stringify({ schemaVersion: 1, kind: 'dom_snapshot', id, url, text: `SYNTHETIC DOM ${id}` });
+      fs.mkdirSync(path.join(f.runDir, 'evidence'), { recursive: true });
+      fs.writeFileSync(path.join(f.runDir, rel), payload);
+      const entry = { id, kind: 'dom_snapshot', url, capturedAt: '2026-11-14T02:36:00.000Z', path: rel, sha256: sha256(payload) };
+      const all = f.browser.getEvidence();
+      all.push(entry);
+      return entry;
+    },
+  };
+  const res = await collectMacRun({
+    runDir: f.runDir,
+    backend: 'apple-events',
+    maxFollowingPages: 1,
+    maxSearchPages: 1,
+    deps: { browser: domBrowser, fetchFeeds: f.fetchFeeds, fetchImpl: f.fetchImpl, clock: f.clock, sleep: f.sleep },
+  });
+  assert.equal(res.status, 'collection_imported');
+  const merged = JSON.parse(fs.readFileSync(res.sourcesMerged, 'utf8'));
+  assert.ok(merged.provenance.evidence.some(ev => ev.kind === 'dom_snapshot'));
+  fs.writeFileSync(path.join(f.runDir, 'digest.md'), '# X AI 日报 2026-11-14\n\n## Frameworks / Infra\n- **Synth**：https://x.com/alice/status/1\n');
+  fs.writeFileSync(path.join(f.runDir, 'canonical-materials.json'), '{"sources":[]}\n');
+  const snapshot = buildReviewSnapshot({
+    rootDir: f.runDir,
+    digestPath: 'digest.md',
+    sourcesPath: 'sources.merged.json',
+    materialsPaths: ['canonical-materials.json'],
+    evidencePaths: merged.provenance.evidence.map(ev => ev.path),
+    renderedMarkdown: '# X AI 日报 2026-11-14',
+    authorId: 'pipeline:test',
+  });
+  assert.match(snapshot.snapshotSha256, /^[a-f0-9]{64}$/);
 });

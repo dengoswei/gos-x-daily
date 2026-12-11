@@ -263,3 +263,44 @@ test('without a karpathy profile the compatibility fields are empty and its feed
   assert.equal(collection.stats.watchProfiles, 0);
   assert.deepEqual(collection.checks.karpathy, { attempted: false });
 });
+
+test('dom_snapshot evidence imports with SHA-256 verification while invalid kinds, tampered hashes, and escapes fail closed', async t => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-dom-ev-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'evidence'), { recursive: true });
+  const domPayload = JSON.stringify({ schemaVersion: 1, kind: 'dom_snapshot', text: 'SYNTHETIC dom snapshot' });
+  const domSha = createHash('sha256').update(domPayload).digest('hex');
+  fs.writeFileSync(path.join(dir, 'evidence/following.dom.json'), domPayload);
+  fs.writeFileSync(path.join(dir, 'evidence/karpathy.dom.json'), domPayload);
+
+  const bundle = {
+    schemaVersion: 1,
+    transport: 'gos-supported-browser',
+    startedAt: '2026-10-17T00:50:00.000Z',
+    capturedAt,
+    evidence: [
+      { id: 'following', url: 'https://x.com/home', kind: 'dom_snapshot', capturedAt, path: 'evidence/following.dom.json', sha256: domSha },
+      { id: 'karpathy', url: 'https://x.com/karpathy', kind: 'dom_snapshot', capturedAt, path: 'evidence/karpathy.dom.json', sha256: domSha },
+    ],
+    feeds: {
+      xFollowing: { status: 'ok', view: 'following', pages: [{ evidenceId: 'following', items: [post('1')] }] },
+      karpathy: { status: 'ok', pages: [{ evidenceId: 'karpathy', items: [post('2', { url: 'https://x.com/karpathy/status/2' })] }] },
+    },
+  };
+  assert.equal(verifyEvidenceFiles(bundle, dir), true);
+  const collection = convert(bundle);
+  assert.equal(collection.provenance.evidence[0].kind, 'dom_snapshot');
+
+  for (const badKind of ['html', '', null]) {
+    const bad = structuredClone(bundle);
+    bad.evidence[0].kind = badKind;
+    assert.throws(() => convert(bad), /screenshot or dom_snapshot kind/);
+  }
+  const tampered = structuredClone(bundle);
+  tampered.evidence[0].sha256 = '0'.repeat(64);
+  assert.throws(() => verifyEvidenceFiles(tampered, dir), /hash mismatch/);
+
+  const escaped = structuredClone(bundle);
+  escaped.evidence[0].path = '../outside.dom.json';
+  assert.throws(() => verifyEvidenceFiles(escaped, dir), /inside the artifact directory/);
+});

@@ -98,6 +98,8 @@ test('rendering distinguishes current screenshot evidence from cumulative rollin
   assert.match(line, /滚动覆盖账本累计观察 3 条帖子、链接 5 个/);
   assert.doesNotMatch(line, /本期[^；]*3 条帖子/);
   assert.match(coverageStatusLine({ ...current, provenance: { transport: 'cdp' } }), /滚动覆盖账本累计观察链接 5 个/);
+  assert.match(coverageStatusLine({ ...current, provenance: { transport: 'gos-supported-browser', evidence: Array.from({ length: 3 }, () => ({ kind: 'dom_snapshot' })) } }), /本期为浏览器页面快照抽样（3 份 DOM 快照）/);
+  assert.match(coverageStatusLine({ ...current, provenance: { transport: 'gos-supported-browser', evidence: [{ kind: 'screenshot' }, { kind: 'dom_snapshot' }, { kind: 'dom_snapshot' }] } }), /本期为浏览器页面抽样（1 张截图、2 份 DOM 快照）/);
 });
 
 test('six-hour cap failure splits into exact halves without losing observations', () => {
