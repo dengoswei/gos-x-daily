@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import vm from 'node:vm';
 import {
+  X_EXTRACT_SCRIPT,
   collectMacRun,
   createAppleEventsBrowserDriver,
   inferBlogPublishedAt,
@@ -918,4 +920,144 @@ test('collectMacRun end-to-end with dom_snapshot evidence passes import and buil
     authorId: 'pipeline:test',
   });
   assert.match(snapshot.snapshotSha256, /^[a-f0-9]{64}$/);
+});
+
+test('captureViewBase64 returns null in dom_snapshot mode when screencapture exits without writing a file', async t => {
+  const runDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xdaily-noop-sc-'));
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }));
+  let marker = '';
+  const driver = createAppleEventsBrowserDriver({
+    browserApp: 'Dia',
+    runDir,
+    startedAt: '2026-11-14T02:35:00.000Z',
+    clock: () => Date.parse('2026-11-14T02:36:00.000Z'),
+    sleep: async () => {},
+    osascript: (script, argv) => {
+      if (script.includes('make new window')) {
+        marker = String(argv[0] || '').match(/gos-xdaily-bg-[a-f0-9]+/)?.[0] ?? '';
+        return 'win-1\ntab-1\n';
+      }
+      if (script.includes('javascript')) {
+        const js = argv[2] || '';
+        if (js.includes('1 + 1 === 2')) return JSON.stringify({ __ok: true, value: { ok: true, title: marker, ready: 'complete' } });
+        if (js.includes('document.title =')) return JSON.stringify({ __ok: true, value: 'Blog Index' });
+        return JSON.stringify({ __ok: true, value: true });
+      }
+      return 'ok';
+    },
+    findCgWindowId: () => '999',
+    screencapture: () => {},
+  });
+  await driver.init();
+  assert.equal(await driver.captureViewBase64(), null);
+  await driver.close();
+});
+
+test('X_EXTRACT_SCRIPT supports new X.com Tailwind/Base-UI DOM with snowflake timestamps, quotes, metrics, and ad skip', () => {
+  const makeNode = (tag, attrs = {}, children = [], text = '') => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: attrs.id ?? '',
+      className: attrs.className ?? '',
+      innerText: text,
+      attrs,
+      children,
+      parentElement: null,
+      clicked: false,
+      click() { node.clicked = true; },
+      getAttribute: k => (k === 'id' ? (node.id || null) : k === 'class' ? (node.className || null) : (attrs[k] ?? null)),
+      closest(sel) {
+        for (let cur = node; cur; cur = cur.parentElement) {
+          if (matches(cur, sel)) return cur;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = cur => {
+          for (const ch of cur.children) {
+            if (parts.some(p => matches(ch, p))) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) { return node.querySelectorAll(sel)[0] ?? null; },
+    };
+    for (const ch of children) ch.parentElement = node;
+    return node;
+  };
+  const matches = (el, sel) => {
+    if (sel === 'article') return el.tagName === 'ARTICLE';
+    if (sel === 'article button') return el.tagName === 'BUTTON' && Boolean(el.parentElement?.closest('article'));
+    if (sel === 'article[data-testid="tweet"]') return el.tagName === 'ARTICLE' && el.getAttribute('data-testid') === 'tweet';
+    if (sel === 'article[data-testid="tweet"] button[data-testid="tweet-text-show-more-link"]') return false;
+    if (sel === '[data-slot="embedded-tweet-frame"]') return el.getAttribute('data-slot') === 'embedded-tweet-frame';
+    if (sel === 'span') return el.tagName === 'SPAN';
+    if (sel === 'div') return el.tagName === 'DIV';
+    if (sel === 'span, div') return el.tagName === 'SPAN' || el.tagName === 'DIV';
+    if (sel === 'a[href*="/status/"]') return el.tagName === 'A' && String(el.getAttribute('href') || '').includes('/status/');
+    if (sel === 'time[datetime]') return el.tagName === 'TIME' && el.getAttribute('datetime') != null;
+    if (sel === '[data-testid="tweetText"]') return el.getAttribute('data-testid') === 'tweetText';
+    if (sel === 'div[dir="auto"]') return el.tagName === 'DIV' && el.getAttribute('dir') === 'auto';
+    if (sel === 'a[href]') return el.tagName === 'A' && el.getAttribute('href') != null;
+    if (sel === 'a[href$="/analytics"]') return el.tagName === 'A' && String(el.getAttribute('href') || '').endsWith('/analytics');
+    if (sel === '[role="group"][aria-label]') return el.getAttribute('role') === 'group' && el.getAttribute('aria-label') != null;
+    const eng = sel.match(/^\[data-engagement-action="([^"]+)"\]$/);
+    if (eng) return el.getAttribute('data-engagement-action') === eng[1];
+    return false;
+  };
+
+  const showMoreBtn = makeNode('button', {}, [], 'Show more');
+  const quoteArticle = makeNode('article', { role: 'none' }, [
+    makeNode('a', { id: '_r_q_', href: '/quoted_author/status/2131199518591070592' }, [], '1h'),
+    makeNode('div', { dir: 'auto', className: 'text-body line-clamp-5' }, [], 'Quoted claim text'),
+  ]);
+  const quoteFrame = makeNode('div', { 'data-slot': 'embedded-tweet-frame', 'data-href': '/quoted_author/status/2131199518591070592' }, [quoteArticle]);
+  const nestedWrapper = makeNode('article', { role: 'none' }, [
+    makeNode('div', { dir: 'auto', className: 'font-semibold truncate' }, [], 'Alice'),
+    makeNode('a', { id: '_r_3f_-time', href: '/alice/status/2131226901536792776' }, [], '1m'),
+    makeNode('div', { dir: 'auto', className: 'font-normal whitespace-pre-wrap' }, [], 'Main post body about kernels'),
+    makeNode('a', { href: 'https://arxiv.org/abs/2612.00001' }, [], 'Paper'),
+    showMoreBtn,
+    quoteFrame,
+    makeNode('button', { 'data-engagement-action': 'reply' }, [], '12'),
+    makeNode('button', { 'data-engagement-action': 'retweet' }, [], '34'),
+    makeNode('button', { 'data-engagement-action': 'like' }, [], '1.2K'),
+    makeNode('button', { 'data-engagement-action': 'bookmark' }, [], '45'),
+    makeNode('a', { href: '/alice/status/2131226901536792776/analytics', 'aria-label': '5200 views. View post analytics' }, [], '5.2K'),
+  ]);
+  const topPost = makeNode('article', { role: 'none' }, [nestedWrapper]);
+  const adPost = makeNode('article', { role: 'none' }, [
+    makeNode('a', { id: '_r_ad_-time', href: '/sponsor/status/2091995857826590782' }, [], 'Ad'),
+    makeNode('span', {}, [], 'Ad from sponsor.example'),
+    makeNode('div', { dir: 'auto', className: 'whitespace-pre-wrap' }, [], 'Buy something'),
+  ]);
+  const root = makeNode('body', {}, [topPost, adPost]);
+  const document = {
+    querySelectorAll: sel => root.querySelectorAll(sel),
+    querySelector: sel => root.querySelector(sel),
+  };
+  const result = JSON.parse(JSON.stringify(vm.runInNewContext(`(() => { ${X_EXTRACT_SCRIPT} })()`, {
+    document,
+    location: { href: 'https://x.com/home', pathname: '/home' },
+    URL,
+    BigInt,
+    Date,
+    Number,
+    String,
+    Object,
+    Array,
+    Set,
+    Map,
+  })));
+  assert.equal(showMoreBtn.clicked, true);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].url, 'https://x.com/alice/status/2131226901536792776');
+  assert.equal(result.items[0].publishedAt, '2026-12-11T03:17:44.264Z');
+  assert.equal(result.items[0].text, 'Main post body about kernels\n\n[Quote] Quoted claim text');
+  assert.deepEqual(result.items[0].links, [{ href: 'https://arxiv.org/abs/2612.00001', text: 'Paper' }]);
+  assert.deepEqual(result.items[0].metrics, { replies: 12, reposts: 34, likes: 1200, bookmarks: 45, views: 5200 });
 });

@@ -27,7 +27,24 @@ const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writePrivateJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const X_EXTRACT_SCRIPT = `
+export const X_SHOW_MORE_SCRIPT = `
+  const btns = [
+    ...document.querySelectorAll('article[data-testid="tweet"] button[data-testid="tweet-text-show-more-link"]'),
+    ...[...document.querySelectorAll('article button')].filter(btn =>
+      !btn.closest('[data-slot="embedded-tweet-frame"]') &&
+      /^(?:show more|显示更多)$/i.test((btn.innerText || '').trim())
+    ),
+  ];
+  const clicked = new Set();
+  for (const btn of btns) {
+    if (clicked.has(btn)) continue;
+    clicked.add(btn);
+    try { btn.click(); } catch {}
+  }
+  return clicked.size;
+`;
+
+export const X_EXTRACT_SCRIPT = `
   const parseCompactCount = raw => {
     const m = String(raw ?? '').replace(/,/g, '').match(/(\\d+(?:\\.\\d+)?)\\s*([KkMm万])?/);
     if (!m) return null;
@@ -36,6 +53,16 @@ const X_EXTRACT_SCRIPT = `
     const unit = (m[2] ?? '').toLowerCase();
     const mult = unit === 'k' ? 1e3 : unit === 'm' ? 1e6 : unit === '万' ? 1e4 : 1;
     return Math.round(base * mult);
+  };
+  const decodeSnowflakeIso = statusId => {
+    try {
+      if (!/^\\d{15,22}$/.test(String(statusId ?? ''))) return null;
+      const ms = Number((BigInt(statusId) >> 22n) + 1288834974657n);
+      if (!Number.isFinite(ms) || ms <= 1288834974657 || ms > Date.now() + 60000) return null;
+      return new Date(ms).toISOString();
+    } catch {
+      return null;
+    }
   };
   const extractXMetrics = node => {
     const group = node.querySelector?.('[role="group"][aria-label]');
@@ -55,27 +82,44 @@ const X_EXTRACT_SCRIPT = `
         if (n !== null) metrics[field] = n;
       }
     }
-    for (const [field, testId] of [['replies', 'reply'], ['reposts', 'retweet'], ['likes', 'like'], ['bookmarks', 'bookmark']]) {
+    for (const [field, attr] of [['replies', 'reply'], ['reposts', 'retweet'], ['likes', 'like'], ['bookmarks', 'bookmark']]) {
       if (metrics[field] !== undefined) continue;
-      const el = node.querySelector?.('[data-testid="' + testId + '"]');
+      const el = node.querySelector?.('[data-testid="' + attr + '"]')
+        || [...(node.querySelectorAll?.('[data-engagement-action="' + attr + '"]') ?? [])].find(n => !n.closest?.('[data-slot="embedded-tweet-frame"]'));
       const n = el ? parseCompactCount(el.getAttribute?.('aria-label') || el.innerText || '') : null;
       if (n !== null) metrics[field] = n;
     }
+    if (metrics.views === undefined) {
+      const analyticsEl = [...(node.querySelectorAll?.('a[href$="/analytics"]') ?? [])].find(n => !n.closest?.('[data-slot="embedded-tweet-frame"]'));
+      if (analyticsEl) {
+        const aria = analyticsEl.getAttribute?.('aria-label') || '';
+        const hit = aria.match(/(\\d[\\d,.]*\\s*[KkMm万]?)\\s*(?:views?|次?观看|查看)/i);
+        const n = parseCompactCount(hit ? hit[1] : (analyticsEl.innerText || ''));
+        if (n !== null) metrics.views = n;
+      }
+    }
     return Object.keys(metrics).length ? metrics : undefined;
   };
-  const showMore = document.querySelectorAll('article[data-testid="tweet"] button[data-testid="tweet-text-show-more-link"]');
-  for (const btn of showMore) {
-    try { btn.click(); } catch {}
-  }
+  (() => {
+    ${X_SHOW_MORE_SCRIPT}
+  })();
+  const legacyArticles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+  const articles = legacyArticles.length > 0
+    ? legacyArticles
+    : [...document.querySelectorAll('article')].filter(a => !a.parentElement?.closest?.('article') && !a.closest?.('[data-slot="embedded-tweet-frame"]'));
   const items = [];
-  for (const art of document.querySelectorAll('article[data-testid="tweet"]')) {
-    const labels = [...art.querySelectorAll('span')].map(el => (el.innerText || '').trim());
-    if (labels.includes('Ad') || labels.includes('Promoted') || labels.includes('推广')) continue;
+  for (const art of articles) {
+    const labels = [...art.querySelectorAll('span, div')]
+      .filter(el => !el.closest?.('[data-slot="embedded-tweet-frame"]'))
+      .map(el => (el.innerText || '').trim());
+    if (labels.some(s => /^(?:Ad|Promoted|推广|Ad from\\s)/i.test(s))) continue;
 
     let statusUrl = null;
     let publishedAt = null;
-    for (const anchor of art.querySelectorAll('a[href*="/status/"]')) {
-      const timeEl = anchor.querySelector('time[datetime]');
+    const statusAnchors = [...art.querySelectorAll('a[href*="/status/"]')]
+      .filter(anchor => !anchor.closest?.('[data-slot="embedded-tweet-frame"]'));
+    for (const anchor of statusAnchors) {
+      const timeEl = anchor.querySelector?.('time[datetime]');
       if (!timeEl) continue;
       try {
         const u = new URL(anchor.getAttribute('href'), 'https://x.com');
@@ -87,6 +131,23 @@ const X_EXTRACT_SCRIPT = `
         }
       } catch {}
     }
+    if (!statusUrl) {
+      const ordered = [
+        ...statusAnchors.filter(a => String(a.id || '').endsWith('-time')),
+        ...statusAnchors.filter(a => !String(a.id || '').endsWith('-time')),
+      ];
+      for (const anchor of ordered) {
+        try {
+          const u = new URL(anchor.getAttribute('href'), 'https://x.com');
+          const m = u.pathname.match(/^\\/([A-Za-z0-9_]+)\\/status\\/(\\d+)\\/?$/);
+          if (m) {
+            statusUrl = 'https://x.com/' + m[1] + '/status/' + m[2];
+            publishedAt = decodeSnowflakeIso(m[2]);
+            break;
+          }
+        } catch {}
+      }
+    }
     if (!statusUrl) continue;
 
     const textNodes = [...art.querySelectorAll('[data-testid="tweetText"]')];
@@ -97,9 +158,43 @@ const X_EXTRACT_SCRIPT = `
       const main = (textNodes[0].innerText || '').trim();
       const quote = (textNodes[1].innerText || '').trim();
       text = quote ? (main + (main ? '\\n\\n[Quote] ' : '[Quote] ') + quote) : main;
+    } else {
+      const mainParts = [...art.querySelectorAll('div[dir="auto"]')]
+        .filter(el => {
+          if (el.closest?.('[data-slot="embedded-tweet-frame"]') || el.closest?.('[data-engagement-action]')) return false;
+          const cls = String(el.className || '');
+          return cls.includes('whitespace-pre') && !(cls.includes('font-semibold') && cls.includes('truncate'));
+        })
+        .map(el => (el.innerText || '').trim())
+        .filter(Boolean);
+      let main = mainParts.join('\\n');
+      if (!main) {
+        const fallbackParts = [...art.querySelectorAll('div[dir="auto"]')]
+          .filter(el => {
+            if (el.closest?.('[data-slot="embedded-tweet-frame"]') || el.closest?.('[data-engagement-action]')) return false;
+            const cls = String(el.className || '');
+            const t = (el.innerText || '').trim();
+            return t && !cls.includes('truncate') && !/^@[A-Za-z0-9_]+$/.test(t);
+          })
+          .map(el => (el.innerText || '').trim());
+        main = fallbackParts.join('\\n');
+      }
+      const quoteEl = art.querySelector?.('[data-slot="embedded-tweet-frame"]');
+      let quote = '';
+      if (quoteEl) {
+        const qParts = [...quoteEl.querySelectorAll('div[dir="auto"]')]
+          .filter(el => {
+            const cls = String(el.className || '');
+            return !cls.includes('truncate') && !(cls.includes('font-semibold') && cls.includes('truncate'));
+          })
+          .map(el => (el.innerText || '').trim())
+          .filter(Boolean);
+        quote = qParts.join('\\n') || (quoteEl.innerText || '').trim().slice(0, 1000);
+      }
+      text = quote ? (main + (main ? '\\n\\n[Quote] ' : '[Quote] ') + quote) : main;
     }
     if (!text) {
-      const card = art.querySelector('[data-testid="card.wrapper"], [data-testid="article-cover"]');
+      const card = art.querySelector?.('[data-testid="card.wrapper"], [data-testid="article-cover"]');
       if (card) text = (card.innerText || '').trim();
     }
     if (!text) continue;
@@ -471,7 +566,14 @@ export function createAppleEventsBrowserDriver({
         if (!cgWindowId) throw err;
         screencapture(await rebindCgWindowId(), tmpPath);
       }
+      if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size === 0) {
+        if (evidenceMode === 'dom_snapshot') return null;
+        throw new Error(`screencapture did not write ${path.basename(tmpPath)}`);
+      }
       return fs.readFileSync(tmpPath).toString('base64');
+    } catch (err) {
+      if (evidenceMode === 'dom_snapshot') return null;
+      throw err;
     } finally {
       try { fs.rmSync(tmpPath, { force: true }); } catch {}
     }
@@ -547,7 +649,7 @@ async function collectXFeedPages(driver, { targetUrl, evPrefix, evidenceUrl = ta
     if (ensureHomeTab && step > 1) {
       const pathname = await driver.evalJson('return location.pathname;');
       if (pathname !== '/home') {
-        await driver.openUrl('https://x.com/home', { settleMs: 3500, waitSelector: '[role="tab"], article[data-testid="tweet"], input[autocomplete="username"]' });
+        await driver.openUrl('https://x.com/home', { settleMs: 3500, waitSelector: '[role="tab"], article[data-testid="tweet"], article, input[autocomplete="username"]' });
         await driver.evalJson(`
           const tab = [...document.querySelectorAll('[role="tab"]')].find(t => /^(following|正在关注)$/i.test((t.innerText || '').trim()));
           if (tab && tab.getAttribute('aria-selected') !== 'true') tab.click();
@@ -556,11 +658,7 @@ async function collectXFeedPages(driver, { targetUrl, evPrefix, evidenceUrl = ta
         await sleep(3000);
       }
     }
-    const expanded = await driver.evalJson(`
-      const btns = [...document.querySelectorAll('article[data-testid="tweet"] button[data-testid="tweet-text-show-more-link"]')];
-      for (const btn of btns) { try { btn.click(); } catch {} }
-      return btns.length;
-    `);
+    const expanded = await driver.evalJson(X_SHOW_MORE_SCRIPT);
     if (Number(expanded) > 0) await sleep(400);
     const extracted = await driver.evalJson(X_EXTRACT_SCRIPT);
     await sleep(250);
@@ -1285,7 +1383,7 @@ async function collectViaDriver(driver, {
   try {
     await driver.openUrl('https://x.com/home', {
       settleMs: 3500,
-      waitSelector: '[role="tab"], article[data-testid="tweet"], input[autocomplete="username"]',
+      waitSelector: '[role="tab"], article[data-testid="tweet"], article, input[autocomplete="username"]',
     });
     const homeState = await driver.evalJson(`
       const tabs = [...document.querySelectorAll('[role="tab"]')].map((t, idx) => ({
@@ -1322,7 +1420,7 @@ async function collectViaDriver(driver, {
     const searchUrl = `https://x.com/search?q=${encodeURIComponent(`filter:follows since_time:${sinceSec} until_time:${untilSec}`)}&src=typed_query&f=live`;
     await driver.openUrl(searchUrl, {
       settleMs: 4000,
-      waitSelector: 'article[data-testid="tweet"], [data-testid="emptyState"], [data-testid="primaryColumn"]',
+      waitSelector: 'article[data-testid="tweet"], article, [data-testid="emptyState"], [data-testid="primaryColumn"]',
     });
     const xSearch = await collectXFeedPages(driver, {
       targetUrl: searchUrl, evPrefix: 'xFollowingSearch', evidenceUrl: searchUrl, maxPages: maxSearchPages, clock, sleep,
@@ -1333,7 +1431,7 @@ async function collectViaDriver(driver, {
       const profileUrl = `https://x.com/${profile.handle}`;
       await driver.openUrl(profileUrl, {
         settleMs: 4000,
-        waitSelector: 'article[data-testid="tweet"], [data-testid="emptyState"], [data-testid="primaryColumn"]',
+        waitSelector: 'article[data-testid="tweet"], article, [data-testid="emptyState"], [data-testid="primaryColumn"]',
       });
       const cap = await collectXFeedPages(driver, {
         targetUrl: profileUrl,
